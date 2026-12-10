@@ -70,8 +70,8 @@ Caddy module ID remains `dns.providers.route53`.
 - Do not compile old and new implementations of the same plugin together.
 - There is no automatic redirect or compatibility shim for old Go module paths.
   Existing source and tags in original repositories remain available.
-- The destination repository is currently private; remote fetches require access.
-  Public legacy READMEs state this explicitly.
+- The destination repository is public; remote fetches do not require repository
+  access credentials or `GOPRIVATE` for this module.
 - Repository-specific release/deployment/assistant workflows are not copied.
   The monorepo has its own tests and build checks.
 

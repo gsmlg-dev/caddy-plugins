@@ -68,5 +68,5 @@ part of this package. The original screenshots are retained in
 
 ## Repository access
 
-This monorepo is currently private. Remote xcaddy builds require GitHub Git credentials
-and `GOPRIVATE=github.com/gsmlg-dev/caddy-plugins`. See the [root README](../README.md).
+This monorepo is public. Remote xcaddy builds do not require GitHub credentials
+or `GOPRIVATE` for this module. See the [root README](../README.md).

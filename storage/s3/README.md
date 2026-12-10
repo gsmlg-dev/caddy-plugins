@@ -21,7 +21,7 @@ xcaddy build v2.11.9 \
   --replace github.com/gsmlg-dev/caddy-plugins=.
 ```
 
-Remote builds require access to the private monorepo. See the [root README](../../README.md).
+The monorepo is public. See the [root README](../../README.md) for build instructions.
 
 ## Configuration
 

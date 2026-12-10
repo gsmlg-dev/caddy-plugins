@@ -20,7 +20,7 @@ For a local checkout, run from the repository root:
 xcaddy build v2.11.9 --with github.com/gsmlg-dev/caddy-plugins/proxydump --replace github.com/gsmlg-dev/caddy-plugins=.
 ```
 
-Remote builds require access to the private monorepo. See the [root README](../README.md).
+The monorepo is public. See the [root README](../README.md) for build instructions.
 
 ## Usage
 

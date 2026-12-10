@@ -36,8 +36,8 @@ Install the tested xcaddy version:
 go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
 ```
 
-For a remote build, this repository is currently **private**. Configure your normal
-GitHub Git credentials and set `GOPRIVATE=github.com/gsmlg-dev/caddy-plugins`.
+This repository is public. Remote builds do not require GitHub credentials or
+`GOPRIVATE` for this module.
 
 Select a plugin, several plugins with repeated `--with`, or the aggregate package:
 

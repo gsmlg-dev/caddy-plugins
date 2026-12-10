@@ -20,7 +20,7 @@ commit `f0e4b1afb5f02f743a789dc14679b6409c874057`.
 xcaddy build v2.11.9 --with github.com/gsmlg-dev/caddy-plugins/handlerplugin@main
 ```
 
-The repository is private; see the root README for access requirements.
+The repository is public; see the root README for build instructions.
 Use a release or commit instead of `main` when pinning a deployment.
 Build this package instead of the former standalone package, since both register
 the same Caddy module ID.
