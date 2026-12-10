@@ -1,64 +1,99 @@
 # Caddy Plugins
 
-A shared repository for GSMLG's Caddy plugins.
+GSMLG's Caddy plugins, maintained in one Go module with independently selectable packages.
 
-## Status
+## Plugins
 
-Repository scaffold only. Existing plugins have not been migrated.
-No plugin packages or releases are available from this repository yet.
+| Plugin | Package directory | Caddy module ID | Description |
+| --- | --- | --- | --- |
+| Admin UI | [adminui](adminui/) | `http.handlers.caddy_admin_ui` | Embedded web interface for the Caddy admin API |
+| S3 storage | [storage/s3](storage/s3/) | `caddy.storage.s3` | S3-compatible certificate and Caddy storage |
+| OAuth2 | [oauth2](oauth2/) | `http.handlers.caddy_oauth2` | OAuth2 authorization-code client and token forwarding |
+| Handler plugin | [handlerplugin](handlerplugin/) | `http.handlers.handler_plugin` | External handler processes using HashiCorp go-plugin |
+| Proxy dump | [proxydump](proxydump/) | `http.handlers.reverse_proxy_dump` | Bounded request/response capture for proxy debugging |
+| Route53 | [dns/route53](dns/route53/) | `dns.providers.route53` | Route53 DNS provider for ACME DNS challenges |
+| IP Location | [experimental/ip-location](experimental/ip-location/) | Reserved draft: `http.handlers.ip_location` | Unfinished source retained for future development; not buildable |
 
-## Organization
+The first six plugins can be selected separately. The [all](all/) package imports
+all six. IP Location is excluded from builds and the aggregate package.
 
-This repository uses one Go module:
+Each plugin's README describes its configuration and inherited limitations.
+Migration does not imply a new production-readiness or external-service audit.
 
-`github.com/gsmlg-dev/caddy-plugins`
+## Baseline and dependencies
 
-Each plugin will live in a separate Go package. Plugins can be selected
-individually when building Caddy with xcaddy. All packages share the module's
-dependency configuration and release version.
+- Go **1.26.0**, matching the minimum in [Caddy v2.11.9's go.mod](https://github.com/caddyserver/caddy/blob/v2.11.9/go.mod).
+- Caddy **v2.11.9**, the latest stable release verified on 2026-12-10.
+- One root `go.mod` and `go.sum`; plugin directories are Go packages, not nested modules.
+- Go requirements follow the latest stable Caddy release. Update the baseline,
+  dependency and development/CI configuration together when adopting a newer release.
 
-### Planned layout
+## Build
 
-| Directory | Purpose |
-| --- | --- |
-| `adminui/` | Caddy Admin UI |
-| `storage/s3/` | S3-compatible storage |
-| `oauth2/` | OAuth2 integration |
-| `handlerplugin/` | External handler plugin support |
-| `proxydump/` | Reverse proxy request and response capture |
-| `geoip/` | Experimental GeoIP integration, pending implementation review |
-| `internal/` | Shared implementation details |
-| `examples/` | Configuration and integration examples |
-| `all/` | Optional package importing an explicitly documented plugin set |
+Install the tested xcaddy version:
 
-These directories will be added as their implementations are migrated.
-The module root is not a plugin entry point.
+```sh
+go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
+```
 
-## Development
+For a remote build, this repository is currently **private**. Configure your normal
+GitHub Git credentials and set `GOPRIVATE=github.com/gsmlg-dev/caddy-plugins`.
 
-The Go baseline follows the minimum Go version declared by the latest stable
-Caddy release.
+Select a plugin, several plugins with repeated `--with`, or the aggregate package:
 
-Current baseline (verified 2026-12-10): [Caddy v2.11.9](https://github.com/caddyserver/caddy/releases/tag/v2.11.9)
-requires [Go 1.26.0](https://github.com/caddyserver/caddy/blob/v2.11.9/go.mod).
-The root `go.mod` uses the same `go 1.26.0` directive.
+```sh
+xcaddy build v2.11.9 --with github.com/gsmlg-dev/caddy-plugins/adminui@main
+xcaddy build v2.11.9 --with github.com/gsmlg-dev/caddy-plugins/all@main
+```
 
-When adopting a newer stable Caddy release, update this baseline and any
-development or CI toolchain configuration to match that release's requirements.
+For development, run from the repository root and replace the **root module**:
 
-Caddy and other dependencies will be added when the first plugin is migrated.
+```sh
+xcaddy build v2.11.9 \
+  --with github.com/gsmlg-dev/caddy-plugins/all \
+  --replace github.com/gsmlg-dev/caddy-plugins=.
+```
 
-Migration should preserve each plugin's existing Caddy module ID,
-Caddyfile directives, and configuration contract. Go import paths will change.
+Keep Admin UI's committed `adminui/build/` assets: remote Go/xcaddy builds use
+them directly and do not require a frontend build.
 
-Each plugin should be tested separately, alongside builds of supported
-plugin combinations.
+Do not combine an original plugin package with its migrated replacement in one
+Caddy binary: they retain the same Caddy module IDs. This also applies to the
+upstream Route53 plugin and this repository's Route53 package.
+
+## Development and verification
+
+```sh
+go test -race ./...
+go vet ./...
+./scripts/check-builds.sh
+```
+
+The build check compiles each of the six plugins separately and then `all`,
+checks registration, and checks that single-plugin binaries do not pull in the
+other plugins. It uses the Caddy version selected by the root module.
+
+IP Location's incomplete files have `//go:build ignore` constraints. Its historical
+module declaration is preserved as `go.mod.txt`, not an active nested module.
+
+## Migration
+
+See [docs/MIGRATION.md](docs/MIGRATION.md) for old-to-new paths and exact source
+commits. Original repositories retain their existing code, tags and history;
+their READMEs point here for continued development.
+
+The migration changes Go import/build paths while preserving existing Caddyfile
+directives, JSON fields and registered module IDs for the six buildable plugins.
+The unfinished location draft has been renamed to **IP Location**.
 
 ## Releases
 
-Releases use repository-level semantic version tags, such as `v0.1.0`.
-Each release covers the entire Go module. Release notes should identify
-changes by plugin.
+Repository-level tags, such as `v0.1.0`, version the entire Go module.
+Release notes identify changes by plugin. Packages can be selected independently,
+but share one module version in a build. The migration itself does not create a
+release tag.
 
-Plugin packages can be selected independently, but packages from this
-module share one module version in a given build.
+## Licenses
+
+Imported component licenses and notices are retained in their directories.
+See [LICENSES.md](LICENSES.md) for the source license inventory.

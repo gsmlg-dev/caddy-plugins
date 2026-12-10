@@ -1,0 +1,8 @@
+**
+!go.mod
+!go.sum
+!dns/
+!dns/route53/
+!dns/route53/**
+dns/route53/docker-test/.env
+dns/route53/docker-test/debug/**

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+module_path="github.com/gsmlg-dev/caddy-plugins"
+caddy_version="$(go list -m -f '{{.Version}}' github.com/caddyserver/caddy/v2)"
+xcaddy_bin="${XCADDY_BIN:-xcaddy}"
+mkdir -p "$repo_root/bin"
+
+plugin_paths=(adminui storage/s3 oauth2 handlerplugin proxydump dns/route53)
+module_ids=(
+  http.handlers.caddy_admin_ui
+  caddy.storage.s3
+  http.handlers.caddy_oauth2
+  http.handlers.handler_plugin
+  http.handlers.reverse_proxy_dump
+  dns.providers.route53
+)
+
+for plugin_index in "${!plugin_paths[@]}" all; do
+  if [[ "$plugin_index" == all ]]; then
+    plugin_path=all
+  else
+    plugin_path="${plugin_paths[$plugin_index]}"
+  fi
+  output="$repo_root/bin/caddy-${plugin_path//\//-}"
+  "$xcaddy_bin" build "$caddy_version" \
+    --output "$output" \
+    --with "$module_path/$plugin_path" \
+    --replace "$module_path=$repo_root"
+
+  module_list="$output.modules"
+  "$output" list-modules > "$module_list"
+  for check_index in "${!module_ids[@]}"; do
+    if [[ "$plugin_index" == all || "$plugin_index" == "$check_index" ]]; then
+      grep -Fxq "${module_ids[$check_index]}" "$module_list"
+    elif grep -Fxq "${module_ids[$check_index]}" "$module_list"; then
+      printf 'Unexpected plugin %s in %s\n' "${module_ids[$check_index]}" "$plugin_path" >&2
+      exit 1
+    fi
+  done
+  printf 'Verified %s with Caddy %s\n' "$plugin_path" "$caddy_version"
+done
