@@ -2,7 +2,7 @@
 
 ## Project Structure
 
-The root `go.mod` covers six independently buildable Caddy plugins. HTTP handlers live in `adminui/`, `oauth2/`, `handlerplugin/`, and `proxydump/`. The S3 storage backend lives in `storage/s3/` and the Route53 DNS provider in `dns/route53/`. Each plugin has its own README and package tests. The `all/` package imports all six plugins for a combined binary. Keep the unfinished `experimental/ip-location/` draft excluded from builds.
+The root `go.mod` covers seven independently buildable Caddy plugins. HTTP handlers live in `adminui/`, `oauth2/`, `handlerplugin/`, `proxydump/`, and `ip-location/`. The S3 storage backend lives in `storage/s3/` and the Route53 DNS provider in `dns/route53/`. Each plugin has its own README and package tests. The `all/` package imports all seven plugins for a combined binary. Keep the archived `experimental/ip-location/` draft excluded from builds.
 
 ## Build and Local Development
 

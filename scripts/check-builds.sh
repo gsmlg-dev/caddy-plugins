@@ -9,7 +9,7 @@ caddy_version="$(go list -m -f '{{.Version}}' github.com/caddyserver/caddy/v2)"
 xcaddy_bin="${XCADDY_BIN:-xcaddy}"
 mkdir -p "$repo_root/bin"
 
-plugin_paths=(adminui storage/s3 oauth2 handlerplugin proxydump dns/route53)
+plugin_paths=(adminui storage/s3 oauth2 handlerplugin proxydump dns/route53 ip-location)
 module_ids=(
   http.handlers.caddy_admin_ui
   caddy.storage.s3
@@ -17,6 +17,7 @@ module_ids=(
   http.handlers.handler_plugin
   http.handlers.reverse_proxy_dump
   dns.providers.route53
+  "http.handlers.ip_location ip_location"
 )
 
 for plugin_index in "${!plugin_paths[@]}" all; do
@@ -34,12 +35,15 @@ for plugin_index in "${!plugin_paths[@]}" all; do
   module_list="$output.modules"
   "$output" list-modules > "$module_list"
   for check_index in "${!module_ids[@]}"; do
-    if [[ "$plugin_index" == all || "$plugin_index" == "$check_index" ]]; then
-      grep -Fxq "${module_ids[$check_index]}" "$module_list"
-    elif grep -Fxq "${module_ids[$check_index]}" "$module_list"; then
-      printf 'Unexpected plugin %s in %s\n' "${module_ids[$check_index]}" "$plugin_path" >&2
-      exit 1
-    fi
+    read -r -a ids <<< "${module_ids[$check_index]}"
+    for id in "${ids[@]}"; do
+      if [[ "$plugin_index" == all || "$plugin_index" == "$check_index" ]]; then
+        grep -Fxq "$id" "$module_list"
+      elif grep -Fxq "$id" "$module_list"; then
+        printf 'Unexpected module %s in %s\n' "$id" "$plugin_path" >&2
+        exit 1
+      fi
+    done
   done
   printf 'Verified %s with Caddy %s\n' "$plugin_path" "$caddy_version"
 done

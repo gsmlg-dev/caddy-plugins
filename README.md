@@ -12,10 +12,9 @@ GSMLG's Caddy plugins, maintained in one Go module with independently selectable
 | Handler plugin | [handlerplugin](handlerplugin/) | `http.handlers.handler_plugin` | External handler processes using HashiCorp go-plugin |
 | Proxy dump | [proxydump](proxydump/) | `http.handlers.reverse_proxy_dump` | Bounded request/response capture for proxy debugging |
 | Route53 | [dns/route53](dns/route53/) | `dns.providers.route53` | Route53 DNS provider for ACME DNS challenges |
-| IP Location | [experimental/ip-location](experimental/ip-location/) | Reserved draft: `http.handlers.ip_location` | Unfinished source retained for future development; not buildable |
+| IP Location | [ip-location](ip-location/) | `ip_location`, `http.handlers.ip_location` | Match and log client locations using a shared, automatically updated DB-IP database or a local MMDB |
 
-The first six plugins can be selected separately. The [all](all/) package imports
-all six. IP Location is excluded from builds and the aggregate package.
+Each plugin can be selected separately. The [all](all/) package imports all seven.
 
 Each plugin's README describes its configuration and inherited limitations.
 Migration does not imply a new production-readiness or external-service audit.
@@ -69,12 +68,9 @@ go vet ./...
 ./scripts/check-builds.sh
 ```
 
-The build check compiles each of the six plugins separately and then `all`,
+The build check compiles each plugin separately and then `all`,
 checks registration, and checks that single-plugin binaries do not pull in the
 other plugins. It uses the Caddy version selected by the root module.
-
-IP Location's incomplete files have `//go:build ignore` constraints. Its historical
-module declaration is preserved as `go.mod.txt`, not an active nested module.
 
 ## Migration
 
@@ -83,8 +79,9 @@ commits. Original repositories retain their existing code, tags and history;
 their READMEs point here for continued development.
 
 The migration changes Go import/build paths while preserving existing Caddyfile
-directives, JSON fields and registered module IDs for the six buildable plugins.
-The unfinished location draft has been renamed to **IP Location**.
+directives, JSON fields and registered module IDs for the six plugins that were
+buildable at migration time. The original IP Location draft is preserved under
+[`experimental/ip-location/`](experimental/ip-location/).
 
 ## Releases
 

@@ -18,8 +18,10 @@ repository history remains available at those repositories.
 | [route53](https://github.com/gsmlg-dev/route53) | master, `7b6ad1579a25333095a481d5d1bf5f4d8fa364f2` | [dns/route53](../dns/route53/) |
 | [caddy-geoip-location](https://github.com/gsmlg-dev/caddy-geoip-location) | dev, `8351acca015581bd1649409aeb8bcc33ea790278` | [experimental/ip-location](../experimental/ip-location/) |
 
-New plugin import paths consist of the root module path followed by the directory
+Migrated plugin import paths consist of the root module path followed by the directory
 in the table. For example, `github.com/gsmlg-dev/caddy-plugins/storage/s3`.
+The IP Location entry identifies the archived draft. Use
+`github.com/gsmlg-dev/caddy-plugins/ip-location` for the working plugin.
 
 The Elixir integration library `gsmlg-dev/elixir_caddy` is not a Go/Caddy plugin
 and remains a separate project.
@@ -47,7 +49,8 @@ directory `experimental/ip-location`, package `ip_location`, draft module ID
 The draft mixes incomplete Caddy v1 and v2 code, has missing types and functions,
 and is not a working plugin. Its Go files are retained with `//go:build ignore`;
 it is excluded from `all`, `go test ./...` and dependency resolution.
-No placeholder handler is substituted for the missing feature.
+The [IP Location handler](../ip-location/) implements MMDB lookup for Caddy v2
+under the reserved module ID and is included in the aggregate build.
 
 ## Route53
 
