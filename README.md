@@ -36,8 +36,17 @@ The module root is not a plugin entry point.
 
 ## Development
 
-The initial Go baseline is 1.25.0. Caddy and other dependencies will be added
-when the first plugin is migrated.
+The Go baseline follows the minimum Go version declared by the latest stable
+Caddy release.
+
+Current baseline (verified 2026-12-10): [Caddy v2.11.9](https://github.com/caddyserver/caddy/releases/tag/v2.11.9)
+requires [Go 1.26.0](https://github.com/caddyserver/caddy/blob/v2.11.9/go.mod).
+The root `go.mod` uses the same `go 1.26.0` directive.
+
+When adopting a newer stable Caddy release, update this baseline and any
+development or CI toolchain configuration to match that release's requirements.
+
+Caddy and other dependencies will be added when the first plugin is migrated.
 
 Migration should preserve each plugin's existing Caddy module ID,
 Caddyfile directives, and configuration contract. Go import paths will change.
