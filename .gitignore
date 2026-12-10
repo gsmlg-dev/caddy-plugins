@@ -1,0 +1,13 @@
+# Local build and coverage output
+/bin/
+/dist/
+/coverage.out
+/coverage.html
+*.test
+
+# Local workspace overrides
+/go.work
+/go.work.sum
+
+# macOS metadata
+.DS_Store
