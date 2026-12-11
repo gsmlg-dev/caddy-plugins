@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (e.g. 1.2.3)
+        type: string
+        required: true
+      git_ref:
+        description: Git ref to release from
+        type: string
+        required: true
+        default: main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: "off"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.git_ref }}
+          fetch-depth: 0
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Validate the Go module tag
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          version=${VERSION#v}
+          number='(0|[1-9][0-9]*)'
+          identifier="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          # The root module path has no /vN suffix, so it supports v0 and v1.
+          if [[ ! $version =~ ^[01]\.$number\.$number(-$identifier(\.$identifier)*)?$ ]]; then
+            echo "Expected a Go module version such as 1.2.3 or 0.1.0-rc.1" >&2
+            exit 1
+          fi
+          tag="v$version"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            if [[ $(git rev-parse "refs/tags/$tag^{commit}") != $(git rev-parse HEAD) ]]; then
+              echo "$tag already points to another commit" >&2
+              exit 1
+            fi
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      - name: Install xcaddy
+        run: go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
+      - name: Build plugins separately and together
+        run: ./scripts/check-builds.sh
+      - name: Package verified binaries and module lists
+        run: |
+          mkdir -p dist
+          for manifest in bin/*.modules; do
+            name=${manifest#bin/}
+            binary=${name%.modules}
+            tar -czf "dist/$binary-$TAG-linux-amd64.tar.gz" -C bin "$binary" "$name"
+          done
+      - name: Publish the Go module tag
+        run: |
+          if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
+            git tag "$TAG" HEAD
+          fi
+          git push origin "refs/tags/$TAG"
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          if [[ $TAG == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          # Resume an interrupted asset upload before publishing its draft.
+          if [[ $(gh release view "$TAG" --json isDraft --jq .isDraft) == true ]]; then
+            gh release upload "$TAG" dist/*.tar.gz --clobber
+            gh release edit "$TAG" --draft=false "${flags[@]}"
+          else
+            gh release create "$TAG" dist/*.tar.gz --verify-tag --generate-notes "${flags[@]}"
+          fi
