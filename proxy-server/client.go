@@ -61,8 +61,13 @@ func (c *Client) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.Err("basic_auth requires a username and password")
 			}
 		case "protocol":
-			if !d.AllArgs(&c.Protocol) {
+			args := d.RemainingArgs()
+			if len(args) == 0 {
 				return d.ArgErr()
+			}
+			c.Protocol = strings.Join(args, " ")
+			if _, err := proxy.NormalizeProtocol(c.Protocol); err != nil {
+				return d.Err("protocol must be auto, h1, h2, h3, or h3 h2")
 			}
 		case "pac_routing", "tunnel_http":
 			setting := &c.PACRouting

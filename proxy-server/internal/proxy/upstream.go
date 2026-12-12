@@ -45,25 +45,28 @@ func isUpstreamStatusError(err error) bool {
 type Protocol string
 
 const (
-	ProtocolAuto  Protocol = "auto"
-	ProtocolHTTP1 Protocol = "h1"
-	ProtocolHTTP2 Protocol = "h2"
-	ProtocolHTTP3 Protocol = "h3"
+	ProtocolAuto        Protocol = "auto"
+	ProtocolHTTP1       Protocol = "h1"
+	ProtocolHTTP2       Protocol = "h2"
+	ProtocolHTTP3       Protocol = "h3"
+	ProtocolPreferHTTP3 Protocol = "h3 h2"
 )
 
 // NormalizeProtocol validates and normalizes an upstream protocol name.
 func NormalizeProtocol(raw string) (Protocol, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	switch strings.ToLower(strings.Join(strings.Fields(raw), " ")) {
 	case "", "auto":
 		return ProtocolAuto, nil
 	case "h1", "http1", "http/1.1", "http1.1":
 		return ProtocolHTTP1, nil
 	case "h2", "http2", "http/2":
 		return ProtocolHTTP2, nil
+	case "h3 h2":
+		return ProtocolPreferHTTP3, nil
 	case "h3", "http3", "http/3", "quic":
 		return ProtocolHTTP3, nil
 	default:
-		return "", fmt.Errorf("unsupported upstream protocol %q (expected auto, h1, h2, or h3)", raw)
+		return "", fmt.Errorf("unsupported upstream protocol %q (expected auto, h1, h2, h3, or h3 h2)", raw)
 	}
 }
 
@@ -113,6 +116,9 @@ func ParseUpstreamWithProtocol(rawURL, rawProtocol string, insecureTLS bool) (*C
 		return nil, err
 	}
 
+	if proto == ProtocolPreferHTTP3 && scheme != "https" {
+		return nil, errors.New("protocol h3 h2 requires an https:// upstream")
+	}
 	switch scheme {
 	case "http":
 		if proto == ProtocolHTTP2 || proto == ProtocolHTTP3 {
@@ -514,11 +520,16 @@ type h3Pool struct {
 	transport   *http3.Transport
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
+	dialTimeout time.Duration
+	retryDelay  time.Duration
 
-	mu      sync.Mutex
-	closed  bool
-	cc      *http3.ClientConn
-	dialing *h3DialCall
+	mu          sync.Mutex
+	closed      bool
+	cc          *http3.ClientConn
+	draining    map[*http3.ClientConn]struct{}
+	dialing     *h3DialCall
+	retryAfter  time.Time
+	lastDialErr error
 }
 
 func newH3Pool(cfg *Config) *h3Pool {
@@ -532,7 +543,14 @@ func newH3Pool(cfg *Config) *h3Pool {
 		KeepAlivePeriod: 15 * time.Second,
 		MaxIdleTimeout:  60 * time.Second,
 	}
+	dialTimeout, retryDelay := defaultDialTimeout, time.Duration(0)
+	if cfg.Protocol == ProtocolPreferHTTP3 {
+		dialTimeout = 2 * time.Second
+		retryDelay = 30 * time.Second
+	}
 	return &h3Pool{
+		dialTimeout: dialTimeout,
+		retryDelay:  retryDelay,
 		cfg:         cfg,
 		tlsConf:     tlsConf,
 		quicConf:    quicConf,
@@ -556,6 +574,11 @@ func (p *h3Pool) getConn(ctx context.Context) (*http3.ClientConn, error) {
 		p.mu.Unlock()
 		return cc, nil
 	}
+	if time.Now().Before(p.retryAfter) {
+		err := p.lastDialErr
+		p.mu.Unlock()
+		return nil, err
+	}
 	if call := p.dialing; call != nil {
 		p.mu.Unlock()
 		select {
@@ -571,13 +594,27 @@ func (p *h3Pool) getConn(ctx context.Context) (*http3.ClientConn, error) {
 	p.mu.Unlock()
 
 	go func() {
-		dialCtx, cancel := context.WithTimeout(p.closeCtx, defaultDialTimeout)
+		dialCtx, cancel := context.WithTimeout(p.closeCtx, p.dialTimeout)
 		defer cancel()
 
 		qconn, err := quic.DialAddr(dialCtx, p.cfg.UpstreamAddr, p.tlsConf.Clone(), p.quicConf)
 		var cc *http3.ClientConn
 		if err == nil {
 			cc = p.transport.NewClientConn(qconn)
+			if p.cfg.Protocol == ProtocolPreferHTTP3 {
+				// Select H3 only when the peer is ready to process HTTP/3
+				// streams. No origin request is sent during this handshake.
+				select {
+				case <-cc.ReceivedSettings():
+				case <-cc.Context().Done():
+					err = context.Cause(cc.Context())
+				case <-dialCtx.Done():
+					err = dialCtx.Err()
+				}
+				if err != nil {
+					_ = cc.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
+				}
+			}
 		} else {
 			err = fmt.Errorf("QUIC dial %s: %w", p.cfg.UpstreamAddr, err)
 		}
@@ -593,8 +630,14 @@ func (p *h3Pool) getConn(ctx context.Context) (*http3.ClientConn, error) {
 				return
 			}
 			p.cc = cc
+			p.lastDialErr = nil
+			p.retryAfter = time.Time{}
 			call.cc = cc
 		} else {
+			if p.retryDelay > 0 {
+				p.lastDialErr = err
+				p.retryAfter = time.Now().Add(p.retryDelay)
+			}
 			call.err = err
 		}
 		p.dialing = nil
@@ -611,25 +654,41 @@ func (p *h3Pool) getConn(ctx context.Context) (*http3.ClientConn, error) {
 }
 
 func (p *h3Pool) detach(cc *http3.ClientConn) {
-	if cc == nil {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if cc == nil || p.cc != cc {
 		return
 	}
-	p.mu.Lock()
-	if p.cc == cc {
-		p.cc = nil
+	p.cc = nil
+	if cc.Context().Err() != nil {
+		return
 	}
-	p.mu.Unlock()
+	// A peer that sent GOAWAY keeps this connection alive until its last
+	// stream completes. Retain ownership for shutdown while new requests
+	// acquire a new connection.
+	if p.draining == nil {
+		p.draining = make(map[*http3.ClientConn]struct{})
+	}
+	p.draining[cc] = struct{}{}
+	context.AfterFunc(cc.Context(), func() {
+		p.mu.Lock()
+		delete(p.draining, cc)
+		p.mu.Unlock()
+	})
 }
 
 func (p *h3Pool) close() {
 	p.mu.Lock()
 	p.closed = true
-	cc := p.cc
-	p.cc = nil
+	cc, draining := p.cc, p.draining
+	p.cc, p.draining = nil, nil
 	p.mu.Unlock()
 	p.closeCancel()
 	if cc != nil {
 		_ = cc.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
+	}
+	for conn := range draining {
+		_ = conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
 	}
 	_ = p.transport.Close()
 }

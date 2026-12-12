@@ -437,8 +437,46 @@ func (r *Relay) ensureAutoProtocol(ctx context.Context) (bool, *http2.ClientConn
 	}
 }
 
+// preferredConn selects a ready connection before sending any headers or body.
+// An error after selection belongs to that request and cannot trigger fallback.
+func (r *Relay) preferredConn(ctx context.Context) (*http3.ClientConn, *http2.ClientConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	h3, h3Err := r.h3.getConn(ctx)
+	if h3Err == nil {
+		return h3, nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if err := r.closeCtx.Err(); err != nil {
+		return nil, nil, err
+	}
+	h2, err := r.h2.getConn(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("h3 and h2 handshakes failed: %w", errors.Join(h3Err, err))
+	}
+	return nil, h2, nil
+}
+
 func (r *Relay) roundTripUpstream(outReq *http.Request) (*http.Response, Protocol, error) {
 	switch r.cfg.Protocol {
+	case ProtocolPreferHTTP3:
+		h3, h2, err := r.preferredConn(outReq.Context())
+		if err != nil {
+			return nil, ProtocolPreferHTTP3, err
+		}
+		r.attachUpstreamAuth(outReq)
+		if h3 != nil {
+			resp, err := h3.RoundTrip(outReq)
+			if shouldEvictH3(outReq.Context(), err) {
+				r.h3.detach(h3)
+			}
+			return resp, ProtocolHTTP3, err
+		}
+		resp, err := h2.RoundTrip(outReq)
+		return resp, ProtocolHTTP2, err
 	case ProtocolHTTP1:
 		resp, err := r.upstreamTransport.RoundTrip(outReq)
 		return resp, ProtocolHTTP1, err
@@ -503,6 +541,16 @@ func (r *Relay) roundTripH2(outReq *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
+func shouldEvictH3(ctx context.Context, err error) bool {
+	if !shouldEvictSharedConn(ctx, err) {
+		return false
+	}
+	// An individual QUIC stream may be reset while other requests and
+	// future streams on the same connection can continue normally.
+	var reset *quic.StreamError
+	return !errors.As(err, &reset)
+}
+
 func (r *Relay) roundTripH3(outReq *http.Request) (*http.Response, error) {
 	cc, err := r.h3.getConn(outReq.Context())
 	if err != nil {
@@ -510,7 +558,7 @@ func (r *Relay) roundTripH3(outReq *http.Request) (*http.Response, error) {
 	}
 	r.attachUpstreamAuth(outReq)
 	resp, err := cc.RoundTrip(outReq)
-	if err != nil && shouldEvictSharedConn(outReq.Context(), err) {
+	if shouldEvictH3(outReq.Context(), err) {
 		r.h3.detach(cc)
 		if cc.Context().Err() != nil {
 			if cc2, err2 := r.h3.getConn(outReq.Context()); err2 == nil {
@@ -688,6 +736,20 @@ func (r *Relay) dialUpstreamTLS(ctx context.Context) (*tls.Conn, string, error) 
 
 func (r *Relay) openUpstreamTunnel(req *http.Request, target string) (io.ReadWriteCloser, io.Reader, Protocol, error) {
 	switch r.cfg.Protocol {
+	case ProtocolPreferHTTP3:
+		h3, h2, err := r.preferredConn(req.Context())
+		if err != nil {
+			return nil, nil, ProtocolPreferHTTP3, err
+		}
+		if h3 != nil {
+			t, err := r.openH3TunnelOnConn(req.Context(), h3, target)
+			if shouldEvictH3(req.Context(), err) {
+				r.h3.detach(h3)
+			}
+			return t, t, ProtocolHTTP3, err
+		}
+		t, err := r.openH2TunnelOnConn(req, h2, target)
+		return t, t, ProtocolHTTP2, err
 	case ProtocolHTTP1:
 		rwc, rd, err := r.openHTTP1UpstreamTunnel(req, target)
 		return rwc, rd, ProtocolHTTP1, err
@@ -848,7 +910,7 @@ func (r *Relay) openH3UpstreamTunnel(ctx context.Context, target string) (*h3Tun
 		return nil, err
 	}
 	t, err := r.openH3TunnelOnConn(ctx, cc, target)
-	if err != nil && shouldEvictSharedConn(ctx, err) {
+	if shouldEvictH3(ctx, err) {
 		r.h3.detach(cc)
 		if cc.Context().Err() != nil {
 			if cc2, err2 := r.h3.getConn(ctx); err2 == nil {

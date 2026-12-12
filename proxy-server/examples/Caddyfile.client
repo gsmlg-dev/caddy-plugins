@@ -9,7 +9,8 @@
 http://:3128 {
 	bind 127.0.0.1
 	proxy_client {
-		upstream h3://proxy.example.com:443
+		upstream https://proxy.example.com:443
+		protocol h3 h2
 		basic_auth {env.PROXY_USER} {env.PROXY_PASSWORD}
 	}
 }

@@ -142,3 +142,24 @@ func TestProxyClientRelaysLoopbackAndRejectsExternalPeer(t *testing.T) {
 		t.Fatal("expected forbidden for a non-loopback peer")
 	}
 }
+
+func TestProxyClientOrderedProtocolConfiguration(t *testing.T) {
+	adapter := caddyconfig.GetAdapter("caddyfile")
+	config, _, err := adapter.Adapt([]byte(`http://:3128 {
+	proxy_client {
+		upstream https://proxy.example.test
+		protocol h3 h2
+	}
+}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(config), `"protocol":"h3 h2"`) {
+		t.Fatal("adapted config lost ordered protocol")
+	}
+	for _, upstream := range []string{"http://example.test", "h3://example.test", "h2://example.test"} {
+		if _, err := (&Client{Upstream: upstream, Protocol: "h3 h2"}).upstreamConfig(); err == nil {
+			t.Errorf("accepted h3 h2 with incompatible %s", upstream)
+		}
+	}
+}

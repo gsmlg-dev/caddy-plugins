@@ -1,10 +1,10 @@
 # Proxy server
 
 Run Caddy on the client to accept ordinary HTTP proxy requests and HTTPS
-CONNECT from local applications. With an `h3://` upstream, the relay opens
-streams on a shared QUIC connection to the proxy domain. The remote Caddy
-authenticates the relay, then opens a TCP connection to the requested
-destination. The application still verifies the destination's HTTPS certificate.
+CONNECT from local applications. The example prefers a shared QUIC connection
+to the proxy domain and uses HTTP/2 over TLS when QUIC is unavailable.
+The remote Caddy authenticates the relay, then opens a TCP connection to the
+requested destination. The application verifies the destination's HTTPS certificate.
 
 Build either role with the same package:
 
@@ -63,13 +63,22 @@ curl --noproxy '' --proxy http://127.0.0.1:3128 https://example.org/
 address and `bind 127.0.0.1`; a site matching only Host `localhost` would miss
 requests for other destinations. The listener accepts HTTP/1.1, including
 CONNECT. Supported upstream schemes are `h3://`, `h2://`, `https://` and
-`http://`. The optional `protocol` setting selects `auto`, `h1`, `h2` or
-`h3`. Protect upstream credentials with TLS. The client validates the proxy
-certificate against its trust store. H3 uses UDP directly and does not fall
-back to TCP. For a successful request the relay log includes `route=upstream`,
-`proto=h3` and the status. Check these fields for both GET and CONNECT.
+`http://`. With an `https://` upstream, `protocol h3 h2` gives H3 up to two
+seconds to establish a connection and receive peer settings. If that fails,
+the relay tries H2 over TLS and waits 30 seconds before attempting H3 again.
+The next request after that interval can switch back to H3. Protocol
+selection happens before sending the HTTP request or CONNECT. A proxy response
+such as 407 or 502 is final for that attempt. If both transports fail, the
+relay reports an error. The policy excludes HTTP/1.1.
 
-For an H3 upstream that accepts only CONNECT, add `tunnel_http` to
+Use `h3://` or `h2://` to pin a single upstream protocol. The existing
+`protocol auto` on an `https://` upstream uses TCP/TLS ALPN for H2 or H1.
+All TLS modes verify the proxy certificate. The relay log records the actual
+upstream protocol as `proto=h3` or `proto=h2` for both GET and CONNECT.
+Inside an HTTPS CONNECT tunnel the application negotiates TLS with the
+destination independently.
+
+For a fixed H3 upstream that accepts only CONNECT, add `tunnel_http` to
 `proxy_client`. Ordinary HTTP then travels inside an authenticated H3
 CONNECT stream to the origin's port. The relay reuses these connections
 per origin. The default sends ordinary HTTP requests natively over H3.
