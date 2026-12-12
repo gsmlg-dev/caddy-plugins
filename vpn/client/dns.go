@@ -1,0 +1,382 @@
+package client
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
+	"golang.org/x/net/dns/dnsmessage"
+)
+
+const (
+	maxPendingDNSQueries = 4096
+	pendingDNSLifetime   = 30 * time.Second
+)
+
+type dnsQueryKey struct {
+	client, server         netip.Addr
+	clientPort, serverPort uint16
+	id                     uint16
+}
+
+type pendingDNSQuery struct {
+	question dnsmessage.Question
+	expires  time.Time
+}
+
+// dnsTracker is zero-value ready and owns only bounded query metadata, never
+// packet buffers. It is separate from the domain-cache lock.
+type dnsTracker struct {
+	mu        sync.Mutex
+	pending   map[dnsQueryKey]pendingDNSQuery
+	nextSweep time.Time
+}
+
+func parseDNSPacket(packet []byte) (protocol.IPPacket, dnsmessage.Message, bool) {
+	ip, err := protocol.ParseIPPacket(packet)
+	if err != nil || ip.Fragmented || ip.Protocol != 17 || len(ip.Payload) < 8 || int(binary.BigEndian.Uint16(ip.Payload[4:6])) != len(ip.Payload) {
+		return ip, dnsmessage.Message{}, false
+	}
+	var message dnsmessage.Message
+	if err = message.Unpack(ip.Payload[8:]); err != nil || message.Header.OpCode != 0 || len(message.Questions) != 1 || message.Questions[0].Class != dnsmessage.ClassINET {
+		return ip, message, false
+	}
+	return ip, message, true
+}
+
+// observeDNSQuery sees the original, pre-translation TUN packet after a flow
+// has been selected, immediately before transmission. A failed write must call
+// forgetDNSQuery; registering first avoids racing a fast inbound response.
+func (c *Client) observeDNSQuery(packet []byte) {
+	ip, query, ok := parseDNSPacket(packet)
+	if !ok || query.Header.Response || query.Header.Truncated || ip.DstPort != 53 || ip.SrcPort == 0 {
+		return
+	}
+	key := dnsQueryKey{client: ip.SrcIP, server: ip.DstIP, clientPort: ip.SrcPort, serverPort: ip.DstPort, id: query.Header.ID}
+	now := time.Now()
+	tracker := &c.dnsTracker
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if tracker.pending == nil {
+		tracker.pending = make(map[dnsQueryKey]pendingDNSQuery)
+	}
+	if !now.Before(tracker.nextSweep) {
+		for key, pending := range tracker.pending {
+			if !pending.expires.After(now) {
+				delete(tracker.pending, key)
+			}
+		}
+		tracker.nextSweep = now.Add(time.Second)
+	}
+	if _, exists := tracker.pending[key]; !exists && len(tracker.pending) >= maxPendingDNSQueries {
+		return
+	}
+	tracker.pending[key] = pendingDNSQuery{question: query.Questions[0], expires: now.Add(pendingDNSLifetime)}
+}
+
+func (c *Client) forgetDNSQuery(packet []byte) {
+	ip, query, ok := parseDNSPacket(packet)
+	if !ok || query.Header.Response || ip.DstPort != 53 {
+		return
+	}
+	key := dnsQueryKey{client: ip.SrcIP, server: ip.DstIP, clientPort: ip.SrcPort, serverPort: ip.DstPort, id: query.Header.ID}
+	tracker := &c.dnsTracker
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if pending, exists := tracker.pending[key]; exists && pending.question == query.Questions[0] {
+		delete(tracker.pending, key)
+	}
+}
+
+// observeDNSPacket is called only after the inbound packet has matched an
+// active flow and reverse address translation has restored local addresses.
+// The exact peer tuple, transaction ID and question must match an unexpired
+// outbound query before this response can influence domain routing.
+func (c *Client) observeDNSPacket(packet []byte) {
+	ip, answer, ok := parseDNSPacket(packet)
+	if !ok || !answer.Header.Response || ip.SrcPort != 53 || ip.DstPort == 0 {
+		return
+	}
+	key := dnsQueryKey{client: ip.DstIP, server: ip.SrcIP, clientPort: ip.DstPort, serverPort: ip.SrcPort, id: answer.Header.ID}
+	tracker := &c.dnsTracker
+	tracker.mu.Lock()
+	pending, exists := tracker.pending[key]
+	if exists && !pending.expires.After(time.Now()) {
+		delete(tracker.pending, key)
+		exists = false
+	}
+	if !exists || pending.question != answer.Questions[0] {
+		tracker.mu.Unlock()
+		return
+	}
+	delete(tracker.pending, key)
+	tracker.mu.Unlock()
+	query := dnsmessage.Message{Header: dnsmessage.Header{ID: answer.Header.ID}, Questions: []dnsmessage.Question{pending.question}}
+	c.rememberDNS(query, answer)
+}
+
+func (c *Client) startDNS() error {
+	udp, err := net.ListenPacket("udp", c.cfg.DNSListen)
+	if err != nil {
+		return err
+	}
+	c.resources = append(c.resources, udp)
+	tcp, err := net.Listen("tcp", c.cfg.DNSListen)
+	if err != nil {
+		return err
+	}
+	c.resources = append(c.resources, tcp)
+	limit := make(chan struct{}, 128)
+	go func() {
+		for {
+			buffer := make([]byte, 65535)
+			n, addr, err := udp.ReadFrom(buffer)
+			if err != nil {
+				return
+			}
+			select {
+			case limit <- struct{}{}:
+				go func(query []byte, peer net.Addr) {
+					defer func() { <-limit }()
+					response, err := c.exchangeDNS(c.ctx, query)
+					if err == nil {
+						_, _ = udp.WriteTo(response, peer)
+					}
+				}(buffer[:n], addr)
+			default:
+			}
+		}
+	}()
+	go func() {
+		for {
+			conn, err := tcp.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case limit <- struct{}{}:
+				go func() {
+					defer conn.Close()
+					defer func() { <-limit }()
+					_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+					var size [2]byte
+					for {
+						if _, err := io.ReadFull(conn, size[:]); err != nil {
+							return
+						}
+						n := int(binary.BigEndian.Uint16(size[:]))
+						if n < 12 {
+							return
+						}
+						query := make([]byte, n)
+						if _, err := io.ReadFull(conn, query); err != nil {
+							return
+						}
+						response, err := c.exchangeDNS(c.ctx, query)
+						if err != nil {
+							return
+						}
+						binary.BigEndian.PutUint16(size[:], uint16(len(response)))
+						if _, err = conn.Write(append(size[:], response...)); err != nil {
+							return
+						}
+					}
+				}()
+			default:
+				_ = conn.Close()
+			}
+		}
+	}()
+	return nil
+}
+
+func (c *Client) exchangeDNS(parent context.Context, raw []byte) ([]byte, error) {
+	var query dnsmessage.Message
+	if err := query.Unpack(raw); err != nil || query.Header.Response || len(query.Questions) != 1 {
+		return nil, errors.New("invalid DNS question")
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	name, err := c.choose(c.cfg.DNSOutbound)
+	if err != nil {
+		return dnsFailure(query), nil
+	}
+	// Keep DNS responses within the default DATAGRAM MTU. TCP is used for a
+	// truncated DNS response on the same chosen egress, never a different node.
+	for i := range query.Additionals {
+		if query.Additionals[i].Header.Type == dnsmessage.TypeOPT && uint16(query.Additionals[i].Header.Class) > 1232 {
+			query.Additionals[i].Header.Class = dnsmessage.Class(1232)
+		}
+	}
+	request, err := query.Pack()
+	if err != nil {
+		return nil, err
+	}
+	session, err := c.dialUDPOutbound(ctx, name, c.cfg.DNSUpstream)
+	if err != nil {
+		return dnsFailure(query), nil
+	}
+	defer session.Close()
+	if err = session.WritePacket(ctx, request); err != nil {
+		return dnsFailure(query), nil
+	}
+	response, err := session.ReadPacket(ctx)
+	if err != nil {
+		return dnsFailure(query), nil
+	}
+	var answer dnsmessage.Message
+	if err = answer.Unpack(response); err != nil || !validDNSResponse(query, answer) {
+		return dnsFailure(query), nil
+	}
+	if answer.Header.Truncated {
+		conn, err := c.dialTCPOutbound(ctx, name, c.cfg.DNSUpstream)
+		if err != nil {
+			return dnsFailure(query), nil
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		frame := binary.BigEndian.AppendUint16(nil, uint16(len(request)))
+		frame = append(frame, request...)
+		if _, err = conn.Write(frame); err != nil {
+			return dnsFailure(query), nil
+		}
+		var size [2]byte
+		if _, err = io.ReadFull(conn, size[:]); err != nil {
+			return dnsFailure(query), nil
+		}
+		response = make([]byte, int(binary.BigEndian.Uint16(size[:])))
+		if _, err = io.ReadFull(conn, response); err != nil {
+			return dnsFailure(query), nil
+		}
+		if err = answer.Unpack(response); err != nil || !validDNSResponse(query, answer) {
+			return dnsFailure(query), nil
+		}
+	}
+	c.rememberDNS(query, answer)
+	return response, nil
+}
+func validDNSResponse(q, a dnsmessage.Message) bool {
+	return a.Header.Response && a.Header.ID == q.Header.ID && len(a.Questions) == 1 && a.Questions[0] == q.Questions[0]
+}
+func dnsFailure(q dnsmessage.Message) []byte {
+	q.Header.Response = true
+	q.Header.RCode = dnsmessage.RCodeServerFailure
+	q.Header.RecursionAvailable = true
+	q.Answers = nil
+	q.Authorities = nil
+	q.Additionals = nil
+	raw, _ := q.Pack()
+	return raw
+}
+
+func (c *Client) rememberDNS(q, a dnsmessage.Message) {
+	if a.Header.RCode != dnsmessage.RCodeSuccess || a.Header.Truncated || len(q.Questions) != 1 || q.Questions[0].Class != dnsmessage.ClassINET {
+		return
+	}
+	domain := strings.ToLower(strings.TrimSuffix(q.Questions[0].Name.String(), "."))
+	// Each owner carries the smallest TTL along its CNAME path. Propagating
+	// into a fresh map bounds traversal to eight links even for ordered RRs.
+	owners := map[string]uint32{domain: 3600}
+	for i := 0; i < 8; i++ {
+		changed := false
+		next := make(map[string]uint32, len(owners))
+		for name, ttl := range owners {
+			next[name] = ttl
+		}
+		for _, r := range a.Answers {
+			ownerTTL, known := owners[strings.ToLower(strings.TrimSuffix(r.Header.Name.String(), "."))]
+			if cname, ok := r.Body.(*dnsmessage.CNAMEResource); ok && known && r.Header.Class == dnsmessage.ClassINET {
+				name := strings.ToLower(strings.TrimSuffix(cname.CNAME.String(), "."))
+				ttl := min(ownerTTL, r.Header.TTL)
+				if previous, exists := next[name]; !exists || ttl < previous {
+					next[name] = ttl
+					changed = true
+				}
+			}
+		}
+		owners = next
+		if !changed {
+			break
+		}
+	}
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.domains == nil {
+		c.domains = make(map[netip.Addr]domainEntry)
+	}
+	if len(c.domains) >= 8192 {
+		for ip, entry := range c.domains {
+			for name, expiry := range entry.names {
+				if !expiry.After(now) {
+					delete(entry.names, name)
+				}
+			}
+			if len(entry.names) == 0 {
+				delete(c.domains, ip)
+			}
+		}
+	}
+	for _, r := range a.Answers {
+		ownerTTL, known := owners[strings.ToLower(strings.TrimSuffix(r.Header.Name.String(), "."))]
+		if !known || r.Header.Class != dnsmessage.ClassINET {
+			continue
+		}
+		ttl := min(ownerTTL, r.Header.TTL)
+		if ttl == 0 {
+			continue
+		}
+		var ip netip.Addr
+		switch body := r.Body.(type) {
+		case *dnsmessage.AResource:
+			ip = netip.AddrFrom4(body.A)
+		case *dnsmessage.AAAAResource:
+			ip = netip.AddrFrom16(body.AAAA)
+		default:
+			continue
+		}
+		entry, ok := c.domains[ip]
+		if !ok {
+			if len(c.domains) >= 8192 {
+				continue
+			}
+			entry = domainEntry{names: map[string]time.Time{}}
+		}
+		if len(entry.names) >= 16 {
+			continue
+		}
+		entry.names[domain] = now.Add(time.Duration(ttl) * time.Second)
+		c.domains[ip] = entry
+	}
+}
+func (c *Client) domainFor(ip netip.Addr) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.domains[ip]
+	if !ok {
+		return ""
+	}
+	now := time.Now()
+	name := ""
+	for candidate, expiry := range entry.names {
+		if !expiry.After(now) {
+			delete(entry.names, candidate)
+			continue
+		}
+		if name != "" {
+			return ""
+		}
+		name = candidate
+	}
+	if len(entry.names) == 0 {
+		delete(c.domains, ip)
+	}
+	return name
+}

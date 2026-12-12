@@ -1,0 +1,289 @@
+# GSMLG VPN wire protocol, version 1
+
+This document defines the contract shared by the Go/Caddy implementation and
+the Rust client. Caddy configuration, Go structures, and Rust types are not the
+protocol. `../testdata/wire.json` and `../testdata/rules.json` are executable
+cross-language examples.
+
+## 1. Roles and profiles
+
+An endpoint can run as a server, client, or both. The data model has three
+separate modes:
+
+| Mode | Forwarded data | Reliable control | Preferred payload transport |
+| --- | --- | --- | --- |
+| `ip` | Complete IPv4/IPv6 packets, including inner TCP | Address, route, session and lifetime control | QUIC DATAGRAM |
+| `udp` | UDP payloads to one authorized target | Target and association lifetime | QUIC DATAGRAM |
+| `tcp` | A TCP connection's byte stream | Open and error response | Reliable stream |
+
+The `tcp` mode is a layer-4 proxy, not an alternative representation of a full
+IP tunnel. All complete IP packets use the IP data path, regardless of their
+inner transport protocol.
+
+Transport profiles are:
+
+* Native QUIC, negotiated by TLS ALPN `gsmlg-vpn/1`.
+* HTTP/3, negotiated by ALPN `h3`, with MASQUE CONNECT-IP/CONNECT-UDP.
+* HTTP/2 over TLS, negotiated by ALPN `h2`, carrying packet payloads in Capsules.
+
+HTTP/3 uses QUIC too. A blocked UDP path requires a TCP-based profile. Moving
+from native QUIC to H3 is a change of application protocol; H3 DATAGRAM retains
+unreliable delivery. H2 is explicitly a reliable packet transport fallback.
+Profile fallback must not bypass authentication, certificate validation, or
+destination policy. A flow request that has been sent must not be replayed
+automatically on another profile.
+
+TLS certificates are verified against the configured server name. SNI selects
+the TLS service; HTTP authority selects the HTTP service. Neither is client
+authentication. Early data does not authorize forwarding before validation.
+
+## 2. Native association streams
+
+Each association starts on a client-initiated bidirectional stream. It begins
+with one Open frame and one Reply frame. The first successful Open authenticates
+the connection. All subsequent Opens carry the same credential and must be
+authorized for the same connection identity. No data is forwarded before the
+corresponding association has been authorized.
+
+A control frame is a four-byte unsigned big-endian JSON byte length followed
+by exactly that many UTF-8 bytes. Valid lengths are 1 through 65,536. The JSON
+root is an object. Top-level field names use lowercase ASCII snake_case.
+Duplicate object keys, invalid UTF-8, excessive nesting (over 32 levels), and
+trailing JSON values are rejected. Unknown lowercase fields are ignored for
+forward compatibility. Integers are decoded as integers, never through an
+intermediate floating-point representation. JSON object field order has no
+semantic significance; fixture encodings use the Go declaration order.
+
+### Open
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `version` | integer | Required; exactly `1` |
+| `token` | string | Bearer credential; maximum 8192 bytes |
+| `mode` | string | Required; `ip`, `udp`, or `tcp` |
+| `target` | string | Required for UDP/TCP; `host:port`, bracketed IPv6; absent for IP |
+| `context_id` | integer | Zero or omitted; the server assigns native UDP IDs |
+| `mtu` | integer | Desired IP MTU, or zero/omitted for the server default |
+| `capabilities` | string array | Optional supported mode names; not a substitute for transport negotiation |
+
+Targets contain a nonempty hostname/IP address and decimal port 1..65535.
+Scoped IPv6 addresses and URL userinfo, path or query components are not targets.
+The server resolves names and checks the resulting destination before dialing.
+
+### Reply
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `version` | integer | Required; exactly `1` |
+| `status` | string | Required; `ok` or `error` |
+| `code`, `message` | strings | Error classification and diagnostic; `code` is required on error |
+| `session_id` | string | Opaque authenticated session identifier; not a QUIC connection ID |
+| `context_id` | integer | Native UDP: nonzero server-assigned ID; IP/TCP: zero |
+| `mtu` | integer | Effective IP tunnel MTU, no larger than a nonzero requested MTU |
+| `addresses` | string array | Assigned source IP prefixes; individual addresses use `/32` or `/128` |
+| `routes` | string array | Destination prefixes offered by the remote peer |
+| `dns` | string array | Optional DNS server IP addresses; this is a profile extension |
+| `capabilities` | string array | Selected supported modes |
+
+Error replies never establish an association. Callers retain error classes
+such as authentication failure, permission denial, unsupported protocol, invalid
+request and resource exhaustion; they do not treat authorization errors as a
+reason to retry a different transport.
+
+### Stream lifetime
+
+For IP and UDP, keep the association stream open for the association's lifetime.
+Closing or resetting it removes the association and its queued data. A native
+connection permits at most one active IP association (context zero) and multiple
+UDP associations. Nonzero UDP context IDs are assigned monotonically or otherwise
+without reuse during that connection's lifetime. A reopened IP association needs
+a new connection if stale context-zero data could be confused with the new
+session. Unknown/closed association datagrams are dropped.
+
+After a successful TCP Reply, all remaining stream bytes are raw TCP payload.
+Readers must not buffer bytes past the control frame and lose the beginning of
+that payload. Preserve directional FIN/half-close and reset semantics.
+
+## 3. Native datagrams
+
+Native QUIC DATAGRAM application data consists of a QUIC variable-length
+integer context ID followed by the payload, without another length prefix.
+The QUIC datagram boundary is the application message boundary.
+
+* Context `0`: one complete IP packet.
+* Nonzero context: one UDP payload belonging to the authorized association.
+* An empty UDP payload is valid. An empty IP packet is invalid.
+* Context IDs range from 0 through 2^62-1. Encoders use the shortest width;
+  decoders accept all legal QUIC integer widths, including nonminimal widths.
+* The bounded implementation accepts at most 65,535 payload bytes. The actual
+  DATAGRAM capacity and negotiated IP MTU impose lower limits.
+
+Native IDs are connection-scoped. They are not the same namespace as MASQUE's
+per-request context IDs.
+
+## 4. HTTP profiles
+
+Authentication uses `Authorization: Bearer <token>` on every request. HTTP/1.x
+is not part of this implementation profile.
+
+| Mode | Request | Path |
+| --- | --- | --- |
+| IP | Extended CONNECT, `:protocol=connect-ip` | `/.well-known/masque/ip/*/*/` |
+| UDP | Extended CONNECT, `:protocol=connect-udp` | `/.well-known/masque/udp/{target_host}/{target_port}/` |
+| TCP | Private full-duplex POST, no `:protocol` | `/.well-known/gsmlg/tcp/{target_host}/{target_port}/` |
+
+The authority is the VPN service's hostname, not the target. `target_host`
+supports DNS, IPv4 and IPv6; IPv6 colons are percent-encoded during URI-template
+expansion. Short `/.well-known/udp/{host}/{port}/` and
+`/.well-known/tcp/{host}/{port}/` aliases are accepted by the server helper.
+
+The private TCP POST profile uses `Content-Type: application/octet-stream`.
+After a 200 response, request-body bytes travel to the target TCP socket and
+response-body bytes travel back. Request-body EOF is a send-direction close,
+not permission to discard the response. This is not classic CONNECT and is not
+the CONNECT-TCP draft. Both ends explicitly implement this private profile.
+
+H2/H3 extended CONNECT requires `SETTINGS_ENABLE_CONNECT_PROTOCOL`. H3 packet
+transport additionally requires both QUIC DATAGRAM support and negotiated
+`SETTINGS_H3_DATAGRAM`. Merely registering a Caddy route does not enable either.
+Packet requests and replies identify the Capsule Protocol with
+`Capsule-Protocol: ?1`. Optional request headers `X-VPN-Version: 1` and
+`X-VPN-MTU` carry native-profile preferences.
+
+A successful reply includes `X-VPN-Config`: unpadded base64url of a JSON Reply
+object, bounded to 8192 decoded bytes. HTTP Reply context IDs are always zero,
+including UDP. The metadata is authenticated by the HTTPS connection and is
+validated against the standard IP configuration capsules before applying it.
+It does not replace those capsules.
+
+### Packet mapping
+
+For both CONNECT-IP and CONNECT-UDP, the HTTP Datagram payload is a QUIC varint
+context `0` followed by one packet/payload. H3 adds its standard Quarter Stream
+ID outside that payload; the H3 library manages this field. Native connection
+context IDs must never be inserted in its place.
+
+H2 carries the same HTTP Datagram payload inside a DATAGRAM Capsule (type 0).
+A capsule is QUIC-varint type, QUIC-varint payload length, then payload bytes.
+The implementation bounds capsule payload allocation to 65,543 bytes. Unknown
+capsule types are ignored after safely consuming their bounded payload.
+
+### IP configuration
+
+Use RFC 9484 ADDRESS_ASSIGN (1), ADDRESS_REQUEST (2), and
+ROUTE_ADVERTISEMENT (3). Address assignment entries contain a QUIC-varint request
+ID, one-byte IP version (4/6), 4/16 address bytes, and one-byte prefix length.
+Shorter prefixes have all host bits clear. Each assignment capsule replaces the
+entire previous assignment snapshot; an empty snapshot withdraws all addresses.
+
+A client requiring assigned addresses sends ADDRESS_REQUEST with unique nonzero
+request IDs. An unspecified address requests any address of its family. The
+server answers each request ID with an assignment or all-zero host prefix
+(`0.0.0.0/32` or `::/128`) to indicate refusal. Refusals do not become source
+addresses. Static servers keep their configured assignments and respond with a
+matching-family address, treating a requested address as a preference. Responses
+can contain repeated prefixes with different request IDs; clients compare their
+effective assigned-prefix set. Identical snapshots are harmless.
+
+Route entries contain IP version, inclusive start and end addresses, and an
+IP protocol byte (0 means all protocols). Sort by address family, protocol, then
+start address. Ranges of the same family and protocol must not overlap. An
+all-protocol range must not overlap another protocol's range. Every route capsule
+replaces the complete previous route snapshot. A client may require reconnection
+for actual address/route changes, but must not confuse an identical request
+response with a change.
+
+## 5. MTU, reliability and address mapping
+
+DATAGRAM is unreliable but remains subject to congestion control, scheduling
+and bounded queues. It does not provide fragmentation. Use an effective tunnel
+MTU supported by the complete outer path, including QUIC/H3/context overhead.
+IPv6 requires at least 1280 bytes of IP tunnel payload capacity. Native/H3
+endpoints start QUIC with a 1400-byte Initial packet to accommodate the baseline
+1280-byte inner MTU; a path that cannot support this must fail rather than
+silently advertise an unusable IPv6 link.
+
+Do not move an oversized IP packet to a reliable capsule while continuing to
+advertise an unreliable DATAGRAM link. Report the MTU problem, apply appropriate
+Packet Too Big handling, or terminate/reestablish the whole association with an
+explicit reliable H2 profile. This does not resume existing TCP sessions.
+
+A full IP tunnel preserves IP framing. Multiple exits with different source
+addresses require explicit source mapping and inverse reply mapping, or a
+compatible routed address topology. The stateless Go helper copies packets and
+updates IPv4 headers and TCP/UDP/ICMPv6 pseudo-header checksums. ICMPv4 errors
+3/11/12 and ICMPv6 errors 1..4 are routed using their quoted original flow.
+Address translation also updates matching quoted addresses, quoted IPv4 header
+checksums, visible transport checksums, and the outer ICMP checksum. Truncated
+quotations retain their original IP length and are never padded; the IP header
+and TCP/UDP ports must be available. A partially visible checksum byte cannot be
+safely translated and is rejected. The helper rejects address rewrites of
+fragmented or authenticated/source-routed outer packets. Callers must drop/report
+unsupported mappings or use a more capable network stack, never forward a
+partially rewritten packet.
+Packets needing no address rewrite can still be transported unchanged.
+
+## 6. Rule policy model
+
+Rules are ordered objects with `type`, optional `value`, and `outbound`.
+The first matching rule wins. Reserved actions normalize to `direct` and
+`reject`; other names preserve case and refer to configured outbounds or groups.
+The application validates those references. The pure matcher does not resolve,
+probe, dial or mutate selection state.
+
+| Rule | Value semantics |
+| --- | --- |
+| `DOMAIN` | Exact canonical ASCII/punycode hostname |
+| `DOMAIN-SUFFIX` | Root hostname or subdomain at a label boundary |
+| `DOMAIN-KEYWORD` | Case-insensitive ASCII substring in a known hostname |
+| `IP-CIDR` | Destination IPv4/IPv6 prefix |
+| `SRC-IP-CIDR` | Source IPv4/IPv6 prefix |
+| `NETWORK` | Inner `tcp`, `udp`, `icmp`, or `icmpv6` |
+| `INBOUND` | Exact local inbound name, such as `socks`, `http`, `tun`, or `dns` |
+| `DST-PORT` | Port, comma-separated ports, or inclusive ranges; TCP/UDP only |
+| `RULE-SET` | Name of an immutable local matcher set, OR across its members |
+| `MATCH` | Unconditional; value must be empty |
+
+`rule_sets` maps names to matcher-only Rule arrays. Members have no `outbound`;
+the referring RULE-SET rule supplies the action. Nested sets are permitted,
+cycles and excessive nesting are rejected. Unknown rule types and malformed
+values are configuration errors. This is a documented subset, not compatibility
+with every Clash/Mihomo rule or configuration field.
+
+Metadata has `domain`, `src_ip`, `dst_ip`, `src_port`, `dst_port`, `network`, and
+`inbound`. A missing domain never matches a domain rule. DNS names are normalized
+to lowercase with one trailing dot removed; IPv4-mapped IPv6 addresses normalize
+to IPv4 for CIDR matching. Invalid hostnames do not match domain rules.
+
+The decision reports outbound, rule index (`-1` for default), rule type, and
+normalized rule value. A compiled policy owns its predicates and remains
+unchanged if the caller edits the source map/slices. Hot reload swaps a complete
+compiled policy; existing flow decisions remain pinned to their original exit.
+
+DOMAIN rules do not recover names from arbitrary IP packets. DNS correlation,
+fake-IP translation and optional sniffing belong to the client dataplane. An
+unknown or ambiguous name must not be invented. DIRECT means local client egress,
+not direct egress from the remote VPN server. Outer QUIC/H3/H2 profile selection
+is separate from the rule's inner network and selected outbound.
+
+## 7. Interoperability checks
+
+Both implementations consume the same fixtures. Verify control frame boundaries,
+integer widths, DATAGRAM contexts, address/route capsules, malformed/truncated
+inputs, IPv4/IPv6 metadata, rule ordering, suffix boundaries, normalization and
+invalid-policy rejection. Run real Go-to-Rust transport tests separately: TLS,
+QUIC and HTTP wire records are not deterministic golden fixtures.
+
+The integration contract includes TCP half-close, empty UDP payloads, request
+cancellation, bounded queues, packet sizes, source-prefix validation, mixed web
+traffic on port 443, handshake profile fallback and authorization failures.
+
+## References
+
+* [RFC 9000: QUIC](https://www.rfc-editor.org/rfc/rfc9000.html)
+* [RFC 9221: QUIC DATAGRAM](https://www.rfc-editor.org/rfc/rfc9221.html)
+* [RFC 9297: HTTP Datagrams and Capsules](https://www.rfc-editor.org/rfc/rfc9297.html)
+* [RFC 9298: CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298.html)
+* [RFC 9484: CONNECT-IP](https://www.rfc-editor.org/rfc/rfc9484.html)
+* [RFC 8441: HTTP/2 Extended CONNECT](https://www.rfc-editor.org/rfc/rfc8441.html)
+* [RFC 9220: HTTP/3 Extended CONNECT](https://www.rfc-editor.org/rfc/rfc9220.html)

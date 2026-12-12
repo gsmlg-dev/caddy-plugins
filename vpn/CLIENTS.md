@@ -1,0 +1,207 @@
+# Go and Rust VPN clients
+
+Both clients implement the same authenticated wire profile and rule semantics.
+The Go core can run independently or inside the Caddy `vpn` application. The
+Rust core has its own implementation and CLI; it does not invoke the Go binary.
+See [PROTOCOL.md](spec/PROTOCOL.md) for wire framing and shared fixtures.
+
+## Build and entry points
+
+The Go toolchain follows the root module's Caddy baseline. From the repository:
+
+```sh
+go build -o bin/caddy-vpn-client ./cmd/caddy-vpn-client
+cargo build --locked --release --manifest-path rust/Cargo.toml -p gsmlg-vpn-client
+```
+
+The Rust executable is `rust/target/release/gsmlg-vpn`. Both accept this form:
+
+```sh
+bin/caddy-vpn-client --config vpn/examples/client-proxy.json validate
+bin/caddy-vpn-client --config vpn/examples/client-proxy.json run
+rust/target/release/gsmlg-vpn --config vpn/examples/client-proxy.json validate
+rust/target/release/gsmlg-vpn --config vpn/examples/client-proxy.json run
+```
+
+Set the configured token environment variable before validation or execution.
+Use a separate, sufficiently random token/identity for each device. Client
+configuration and tokens should be readable only by their service account.
+
+For Caddy embedding, use `vpn { client workstation { config /path/client.json } }`
+in the global options block. A server and a client can exist in the same Caddy
+process. See the [server guide](README.md) for the complete Caddyfile shape.
+
+## Configuration
+
+[client-proxy.json](examples/client-proxy.json) runs SOCKS5, HTTP CONNECT/forward
+HTTP, and a DNS listener without changing OS routes. It is useful for initial
+end-to-end checks and for platforms without a built-in TUN adapter.
+
+[client-tun.json](examples/client-tun.json) adds a Linux TUN and consumes the
+assigned addresses, routes and DNS settings from the server. The examples use
+`vpn.example.com` and require replacing it with an actual configured VPN site.
+
+| Field | Meaning |
+| --- | --- |
+| `outbounds` | Named endpoints, each with `address`, `server_name`, credentials and an ordered `protocols` list |
+| `address` | Actual dial destination, explicitly including the port |
+| `server_name` | Certificate name, SNI, and HTTP authority; required even when dialing a numeric IP |
+| `token_env` / `token` | Exactly one credential source; environment variables are preferable |
+| `ca_file` | Optional additional PEM CA roots; public roots remain enabled; certificate validation cannot be disabled |
+| `protocols` | Defaults to `quic`, `h3`, `h2` in that order |
+| `dial_timeout_ms` | Handshake timeout per attempted transport; default 3000 |
+| `groups` | Flat `select`, `fallback`, and `url-test` groups of named endpoints or `direct` |
+| `rules` / `rule_sets` | Ordered rules and reusable matcher-only sets |
+| `default_outbound` | Required fallback rule action |
+| `socks_listen` | Optional numeric loopback address; supports TCP CONNECT and UDP ASSOCIATE |
+| `http_listen` | Optional numeric loopback address; supports CONNECT and ordinary forward HTTP |
+| `dns_listen` | Optional UDP and TCP DNS listener on the same loopback address |
+| `dns_upstream` / `dns_outbound` | Explicit upstream DNS target and selected node/group |
+| `tun` | Optional Linux device configuration; absence means proxy mode |
+| `direct_device` | Explicit packet backend for TUN `DIRECT`; see the routing requirements below |
+| `egress_interface` | Linux physical interface for direct sockets; inferred before installing configured TUN routes when absent |
+
+Device objects contain `name`, `mtu`, `addresses`, `routes`, `dns`, and
+`configure`. `configure: false` means the operator or embedding application
+configures the interface and routing. It does not create a fake packet backend.
+
+## Rules and connection ownership
+
+The first matching rule chooses an action. Supported types are `DOMAIN`,
+`DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `SRC-IP-CIDR`, `DST-PORT`, `NETWORK`,
+`INBOUND`, `RULE-SET`, and `MATCH`. The action is `DIRECT`, `REJECT`, a named
+endpoint, or a named group. Matching and compilation are pure operations;
+socket opening, DNS, and health checks run outside the rule engine.
+
+Rule-set members contain matchers only. A top-level `RULE-SET` rule supplies
+their action. Missing sets, cycles, invalid types and unknown outbounds fail
+validation. Inbound names are `socks`, `http`, and `tun`.
+
+`select` uses its configured `selected` member. `fallback` selects the first
+eligible member. `url-test` requires an explicit HTTP(S) probe URL; there is no
+implicit request to a third-party connectivity service. Probes use each node's
+TCP proxy stream. Health influences new flows; existing flows keep their node.
+An authenticated request already sent to a server is not replayed elsewhere.
+
+DNS answers observed by the local DNS listener or matched UDP DNS flows through
+the TUN provide a bounded, expiring
+domain-to-IP mapping for TUN rules. If several live names share an IP, neither
+client guesses which name a packet belongs to: IP and other available metadata
+determine the rule. This version does not implement fake-IP DNS or promise to
+recover domain names from arbitrary encrypted traffic. Applications using
+independent DoH may therefore match IP rules rather than domain rules. The local
+DNS listener does not automatically become the host resolver; the TUN may use
+server-assigned DNS through its IP session. `dns_outbound` controls queries sent
+to the local DNS listener. Hostname resolution for a `DIRECT` SOCKS/HTTP socket
+uses the physical network's resolver (or a numeric `dns_upstream`); it does not
+inherit that tunnel DNS policy. A loopback resolver stub is contacted locally.
+
+For L3 tunnels the complete original IP packet travels through DATAGRAM,
+including packets carrying TCP. TCP-over-stream is a separate proxy mode used
+by the local SOCKS/HTTP interfaces. Different VPN nodes may assign different
+addresses; the clients pin flows and perform checked source/reverse address
+translation. ICMP errors and Packet Too Big messages use the quoted original
+flow and receive corresponding checksum/address updates. Unsupported fragmented
+or authenticated/source-routed address transformations are rejected explicitly.
+The rule-driven TUN router currently rejects all fragmented IP packets in both
+directions (including IPv6 atomic fragments), because it does not yet maintain a
+fragment-ID association table. This prevents later fragments, which lack ports,
+from selecting a different outbound. Avoid applications that depend on IP
+fragmentation until that capability is implemented.
+
+## Transport and fallback behavior
+
+| Selected transport | IP/UDP data | TCP proxy data |
+| --- | --- | --- |
+| `quic` | Native QUIC DATAGRAM, ALPN `gsmlg-vpn/1` | QUIC bidirectional stream after authenticated Open/Reply |
+| `h3` | HTTP/3 DATAGRAM with request-scoped context | Private duplex POST body |
+| `h2` | Reliable DATAGRAM Capsules in the HTTP body | Private duplex POST body |
+
+HTTP/3 still uses QUIC and UDP. Trying H3 can help when an endpoint or middlebox
+supports HTTP/3 but not the native ALPN. A network blocking UDP requires H2.
+Fallback is selected before opening an authenticated flow. Certificate,
+authentication, and destination-policy failures are terminal for that request.
+
+The default inner MTU is 1280 and the QUIC initial packet size is 1400. A path
+must support the chosen DATAGRAM payload. Oversized packets are never silently
+sent on a reliable stream. The H2 transport is explicitly reported as a Capsule
+fallback. Reconnection can restore service for subsequent flows; it does not
+guarantee that established TCP connections survive an address/transport change.
+
+On the **Caddy server**, Go's Extended CONNECT implementation requires the
+process to start with `GODEBUG=http2xconnect=1` for CONNECT-IP/CONNECT-UDP over
+H2. Setting the variable after process initialization is insufficient. The
+private TCP POST endpoint does not need Extended CONNECT.
+
+The initial Go implementation opens a transport connection per association.
+That makes lifetime and queue ownership explicit; it does not yet pool many
+associations into a single connection. Native wire contexts support pooling
+without changing the protocol.
+
+## Linux TUN and routing
+
+Built-in system TUN setup currently targets Linux, with `/dev/net/tun`,
+`CAP_NET_ADMIN`, and `iproute2`. Interface-bound sockets may also require
+`CAP_NET_RAW`. Configured per-interface DNS uses `resolvectl` and needs a host
+running systemd-resolved. Omit interface DNS configuration or use operator-managed
+setup on systems with a different resolver manager.
+
+Before installing configured TUN routes, clients resolve/pin VPN endpoints and
+preserve host routes to their physical gateway. Default VPN routes are split
+into two `/1` prefixes, preserving the existing physical default route. Only
+routes/interfaces created by this client are removed on shutdown. Partial setup
+failure rolls back owned resources. Names of already-owned interfaces are not
+silently reused.
+
+`DIRECT` from a SOCKS/HTTP input uses a normal socket bound to the physical
+interface when TUN routing is active. A full IP packet arriving from TUN needs
+an actual packet egress backend. For that case, configure `direct_device` and
+the corresponding host policy routing, forwarding, source validation and NAT
+or routed return path. A second TUN by itself does **not** create a direct
+Internet route. This advanced configuration remains operator-managed. The
+clients reject a TUN configuration referencing `DIRECT` without that backend.
+
+Similarly, the server's TUN requires a routed return path or deliberate NAT to
+reach the Internet/LAN. Neither side silently changes global firewall or
+forwarding policy. The provided TUN example routes through the VPN endpoint and
+does not require a client-side direct backend.
+
+Go's exported `BackendFactory`/`device.PacketConn` permits an embedding program
+to provide another platform's VPN API. Rust separates its device adapter from
+packet routing as well. macOS utun, Windows Wintun, Android VpnService, iOS
+NetworkExtension, a graphical application, and a Clash-compatible REST API are
+not included in this first version. The local proxy paths are independent of
+the Linux TUN adapter. Clash-style routing does not mean complete Mihomo YAML,
+subscription, provider, or controller API compatibility.
+
+## Verification
+
+The following commands cover the Go suite, shared Rust fixtures, and actual
+Go-server/Rust-client native QUIC, H3, and H2 traffic:
+
+```sh
+go test -mod=readonly -race ./...
+cargo test --locked --manifest-path rust/Cargo.toml --workspace
+cargo build --locked --manifest-path rust/Cargo.toml -p gsmlg-vpn-client
+VPN_RUST_CLIENT="$PWD/rust/target/debug/gsmlg-vpn" go test -race -count=1 ./vpn/integration
+```
+
+Transport tests include real TLS certificates, authentication failure,
+UDP-blocked H2 fallback, 1280-byte IP packets, and a memory-backed TUN pipeline.
+The server suite also exercises native QUIC v1/v2 coexisting with a real HTTP/3
+site on one UDP socket, QUIC path migration, identity takeover and cleanup.
+Protocol/routing fixtures are shared between languages, including byte-exact
+ICMP quote/checksum transformations.
+
+The privileged Linux device test is separate:
+
+```sh
+go test -c -o /tmp/vpn-device.test ./vpn/device
+sudo env VPN_PRIVILEGED_TUN=1 /tmp/vpn-device.test -test.run TestLinuxTUNLifecycle -test.v
+```
+
+It creates a temporary interface, exchanges a real ICMP packet with the kernel,
+then verifies cleanup. It does not change global forwarding/NAT. Running the
+ordinary test suite without privileges skips this one test. CI contains this
+explicit privileged step. Performance, sustained production load, arbitrary
+network MTUs, and real mobile/desktop VPN integration need separate validation.

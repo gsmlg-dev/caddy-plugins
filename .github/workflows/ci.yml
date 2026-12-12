@@ -47,9 +47,42 @@ jobs:
           fi
       - name: Vet
         run: go vet -mod=readonly ./...
+      - name: Test with race detection
+        run: go test -mod=readonly -race ./...
       - name: Verify module files
         run: go mod tidy -diff
       - name: Install xcaddy
         run: go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
       - name: Build plugins separately and together
         run: ./scripts/check-builds.sh
+      - name: Exercise assembled Caddy and reload
+        run: VPN_CADDY_BINARY="$PWD/bin/caddy-vpn" go test -mod=readonly -race -count=1 -v ./vpn/integration
+
+  vpn-interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: "off"
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path rust/Cargo.toml --all --check
+      - name: Test Rust
+        run: cargo test --locked --manifest-path rust/Cargo.toml --workspace
+      - name: Build both clients
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml -p gsmlg-vpn-client
+          go build -mod=readonly -o bin/caddy-vpn-client ./cmd/caddy-vpn-client
+      - name: Go and Rust transport interoperability
+        run: VPN_RUST_CLIENT="$PWD/rust/target/debug/gsmlg-vpn" go test -mod=readonly -race -count=1 -v ./vpn/integration
+      - name: Linux TUN lifecycle and kernel packet exchange
+        run: |
+          go test -mod=readonly -c -o /tmp/vpn-device.test ./vpn/device
+          sudo env VPN_PRIVILEGED_TUN=1 /tmp/vpn-device.test -test.run TestLinuxTUNLifecycle -test.v

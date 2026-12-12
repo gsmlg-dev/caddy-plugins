@@ -1,0 +1,275 @@
+use crate::config::Outbound;
+use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use gsmlg_vpn_protocol::{MAX_CONTROL, Open, Reply};
+use std::{pin::Pin, sync::Arc};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::mpsc,
+};
+pub mod http;
+pub mod native;
+mod settings;
+
+pub trait ByteStream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> ByteStream for T {}
+pub type Stream = Box<dyn ByteStream>;
+
+pub struct TaskGuard(pub Vec<tokio::task::JoinHandle<()>>);
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+pub struct ManagedStream {
+    pub io: tokio::io::DuplexStream,
+    pub task: tokio::task::JoinHandle<()>,
+}
+impl Drop for ManagedStream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+impl AsyncRead for ManagedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+impl AsyncWrite for ManagedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+pub struct PacketTunnel {
+    pub send: mpsc::Sender<Bytes>,
+    pub receive: mpsc::Receiver<Bytes>,
+    pub info: Reply,
+    pub protocol: &'static str,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+impl PacketTunnel {
+    pub fn new(
+        send: mpsc::Sender<Bytes>,
+        receive: mpsc::Receiver<Bytes>,
+        info: Reply,
+        protocol: &'static str,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    ) -> Self {
+        Self {
+            send,
+            receive,
+            info,
+            protocol,
+            tasks,
+        }
+    }
+}
+impl Drop for PacketTunnel {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+#[async_trait::async_trait]
+pub trait Remote: Send + Sync {
+    fn protocol(&self) -> &'static str;
+    fn closed(&self) -> bool;
+    async fn ip(&self, mtu: u32) -> Result<PacketTunnel>;
+    async fn udp(&self, target: &str) -> Result<PacketTunnel>;
+    async fn tcp(&self, target: &str) -> Result<Stream>;
+}
+
+pub async fn connect(config: &Outbound) -> Result<Arc<dyn Remote>> {
+    // Local trust and credential errors are configuration failures, never fallback signals.
+    config
+        .credential()
+        .map_err(|e| FatalConnect(format!("{e:#}")))?;
+    tls(config, b"h2").map_err(|e| FatalConnect(format!("{e:#}")))?;
+    let mut failures = vec![];
+    for protocol in &config.protocols {
+        let connection = tokio::time::timeout(config.timeout(), async {
+            match protocol.as_str() {
+                "quic" => Ok(Arc::new(native::Native::connect(config).await?) as Arc<dyn Remote>),
+                "h3" => Ok(Arc::new(http::H3::connect(config).await?) as Arc<dyn Remote>),
+                "h2" => Ok(Arc::new(http::H2::connect(config).await?) as Arc<dyn Remote>),
+                _ => bail!("unsupported transport"),
+            }
+        })
+        .await;
+        match connection {
+            Ok(Ok(remote)) => {
+                tracing::info!(protocol=remote.protocol(),server=%config.server_name,"VPN transport established");
+                return Ok(remote);
+            }
+            Ok(Err(err)) => {
+                if security_failure(&err) {
+                    return Err(FatalConnect(format!("{protocol}: {err:#}")).into());
+                }
+                failures.push(format!("{protocol}: {err:#}"));
+            }
+            Err(_) => failures.push(format!("{protocol}: handshake timeout")),
+        }
+    }
+    bail!("all transports failed: {}", failures.join("; "))
+}
+
+#[derive(Debug)]
+pub struct FatalConnect(String);
+impl std::fmt::Display for FatalConnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "terminal VPN handshake failure: {}", self.0)
+    }
+}
+impl std::error::Error for FatalConnect {}
+pub fn terminal(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<FatalConnect>())
+}
+fn security_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if cause.is::<rustls::Error>() {
+            return true;
+        }
+        if let Some(error) = cause.downcast_ref::<quinn::ConnectionError>() {
+            let code = match error {
+                quinn::ConnectionError::TransportError(error) => Some(u64::from(error.code)),
+                quinn::ConnectionError::ConnectionClosed(error) => {
+                    Some(u64::from(error.error_code))
+                }
+                _ => None,
+            };
+            // no_application_protocol may select the next configured transport;
+            // certificate alerts and other TLS authentication failures are terminal.
+            return code.is_some_and(|code| (0x100..0x200).contains(&code) && code != 0x178);
+        }
+        false
+    })
+}
+
+pub fn tls(config: &Outbound, alpn: &[u8]) -> Result<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if !config.ca_file.is_empty() {
+        let bytes = std::fs::read(&config.ca_file).context("read custom CA file")?;
+        let mut input = &bytes[..];
+        let mut certs = rustls_pemfile::certs(&mut input);
+        let mut count = 0;
+        for cert in &mut certs {
+            roots
+                .add(cert.context("parse custom CA")?)
+                .context("add custom CA")?;
+            count += 1;
+        }
+        if count == 0 {
+            bail!("custom CA file contains no certificates");
+        }
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    Ok(tls)
+}
+
+pub async fn write_open<W: AsyncWrite + Unpin>(writer: &mut W, open: &Open) -> Result<()> {
+    open.validate()?;
+    writer
+        .write_all(&gsmlg_vpn_protocol::encode_control(open)?)
+        .await?;
+    writer.flush().await?;
+    Ok(())
+}
+pub async fn read_reply<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Reply> {
+    let n = reader.read_u32().await? as usize;
+    if n == 0 || n > MAX_CONTROL {
+        bail!("invalid control frame size");
+    }
+    let mut body = vec![0; n];
+    reader.read_exact(&mut body).await?;
+    let reply: Reply = gsmlg_vpn_protocol::decode_json(&body)?;
+    reply.validate()?;
+    if reply.status != "ok" {
+        bail!("VPN rejected request ({}): {}", reply.code, reply.message);
+    }
+    Ok(reply)
+}
+
+pub struct QuicStream {
+    pub send: quinn::SendStream,
+    pub receive: quinn::RecvStream,
+}
+impl AsyncRead for QuicStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.receive).poll_read(cx, buf)
+    }
+}
+impl AsyncWrite for QuicStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
+    }
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
+    }
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn certificate_failure_is_terminal_but_network_failure_is_not() {
+        let certificate = anyhow::Error::new(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
+        ));
+        assert!(security_failure(&certificate));
+        let network =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert!(!security_failure(&network));
+        assert!(terminal(&anyhow::Error::new(FatalConnect(
+            "certificate validation failed".into()
+        ))));
+    }
+}

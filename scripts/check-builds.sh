@@ -9,7 +9,7 @@ caddy_version="$(go list -m -f '{{.Version}}' github.com/caddyserver/caddy/v2)"
 xcaddy_bin="${XCADDY_BIN:-xcaddy}"
 mkdir -p "$repo_root/bin"
 
-plugin_paths=(adminui storage/s3 oauth2 handlerplugin proxydump dns/route53 ip-location proxy-server forwardproxy)
+plugin_paths=(adminui storage/s3 oauth2 handlerplugin proxydump dns/route53 ip-location proxy-server forwardproxy vpn)
 module_ids=(
   http.handlers.caddy_admin_ui
   caddy.storage.s3
@@ -20,6 +20,7 @@ module_ids=(
   "http.handlers.ip_location ip_location"
   "http.handlers.proxy_client http.handlers.proxy_pac http.handlers.proxy_server"
   http.handlers.forward_proxy
+  "vpn http.handlers.vpn caddy.packetconns.vpn"
 )
 
 for plugin_index in "${!plugin_paths[@]}" all; do
