@@ -45,10 +45,9 @@ func WithLogger(logger *zap.Logger) Option {
 }
 
 type autoDialCall struct {
-	done  chan struct{}
-	useH2 bool
-	cc    *http2.ClientConn
-	err   error
+	done chan struct{}
+	cc   *http2.ClientConn
+	err  error
 }
 
 // Relay is an unauthenticated local HTTP/HTTPS proxy that routes traffic to an
@@ -61,14 +60,13 @@ type Relay struct {
 	tunnelTransport   *http.Transport
 	directTransport   *http.Transport
 	dialer            *net.Dialer
-	upstreamTLSConf   *tls.Config
 	h2                *h2Pool
 	h3                *h3Pool
 	closeCtx          context.Context
 	closeCancel       context.CancelFunc
 
 	autoMu      sync.Mutex
-	autoIsH1    bool
+	autoH1Until time.Time
 	autoDialing *autoDialCall
 }
 
@@ -122,17 +120,6 @@ func NewRelay(cfg *Config, opts ...Option) (*Relay, error) {
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
-	nextProtos := []string{"http/1.1"}
-	if cfg.Protocol == ProtocolAuto {
-		nextProtos = []string{"h2", "http/1.1"}
-	}
-
-	upstreamTLSConf := &tls.Config{
-		ServerName:         cfg.UpstreamURL.Hostname(),
-		InsecureSkipVerify: cfg.InsecureTLS, //nolint:gosec // user-controlled option for self-signed upstream certs
-		NextProtos:         nextProtos,
-	}
-
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 
 	r := &Relay{
@@ -141,7 +128,6 @@ func NewRelay(cfg *Config, opts ...Option) (*Relay, error) {
 		upstreamTransport: upstreamTransport,
 		directTransport:   directTransport,
 		dialer:            dialer,
-		upstreamTLSConf:   upstreamTLSConf,
 		h2:                newH2Pool(cfg, dialer),
 		h3:                newH3Pool(cfg),
 		closeCtx:          closeCtx,
@@ -355,86 +341,110 @@ func shouldEvictSharedConn(reqCtx context.Context, err error) bool {
 	return true
 }
 
-func (r *Relay) ensureAutoProtocol(ctx context.Context) (bool, *http2.ClientConn, error) {
+// autoConn gives the caller exclusive use of an HTTP/1 connection or a shared
+// HTTP/2 connection. Plain HTTP requests can use the regular HTTP/1 transport
+// (both connections nil) while it keeps idle connections for reuse.
+func (r *Relay) autoConn(ctx context.Context, tunnel bool) (*tls.Conn, *http2.ClientConn, error) {
 	if r.cfg.UpstreamURL.Scheme == "http" {
-		return false, nil, nil
-	}
-	if cc := r.h2.cachedConn(); cc != nil {
-		return true, cc, nil
+		return nil, nil, nil
 	}
 
 	r.autoMu.Lock()
-	if r.autoIsH1 {
-		r.autoMu.Unlock()
-		return false, nil, nil
-	}
 	if cc := r.h2.cachedConn(); cc != nil {
 		r.autoMu.Unlock()
-		return true, cc, nil
+		return nil, cc, nil
 	}
-	if call := r.autoDialing; call != nil {
+	knownH1 := !r.autoH1Until.IsZero()
+	if time.Now().Before(r.autoH1Until) {
 		r.autoMu.Unlock()
-		select {
-		case <-call.done:
-			return call.useH2, call.cc, call.err
-		case <-ctx.Done():
-			return false, nil, ctx.Err()
+		if !tunnel {
+			return nil, nil, nil
 		}
+		return r.dialAutoConn(ctx)
 	}
 
-	call := &autoDialCall{done: make(chan struct{})}
-	r.autoDialing = call
+	var firstTunnel chan *tls.Conn
+	call := r.autoDialing
+	if call == nil {
+		call = &autoDialCall{done: make(chan struct{})}
+		r.autoDialing = call
+		if tunnel {
+			firstTunnel = make(chan *tls.Conn)
+		} else if knownH1 {
+			// Refresh in the background while HTTP requests reuse their H1 pool.
+			r.autoH1Until = time.Now().Add(r.upstreamTransport.IdleConnTimeout)
+		}
+		go r.probeAutoConn(ctx, call, firstTunnel)
+	}
 	r.autoMu.Unlock()
-
-	go func() {
-		dialCtx, cancel := context.WithTimeout(r.closeCtx, defaultDialTimeout)
-		defer cancel()
-
-		tlsConn, proto, err := r.dialUpstreamTLS(dialCtx)
-		if err != nil {
-			r.autoMu.Lock()
-			call.err = err
-			r.autoDialing = nil
-			close(call.done)
-			r.autoMu.Unlock()
-			return
-		}
-
-		if proto == "h2" {
-			cc, err := r.h2.setConnFromTLS(tlsConn)
-			if err != nil {
-				_ = tlsConn.Close()
-				r.autoMu.Lock()
-				call.err = err
-				r.autoDialing = nil
-				close(call.done)
-				r.autoMu.Unlock()
-				return
-			}
-			r.autoMu.Lock()
-			call.useH2 = true
-			call.cc = cc
-			r.autoDialing = nil
-			close(call.done)
-			r.autoMu.Unlock()
-			return
-		}
-
-		_ = tlsConn.Close()
-		r.autoMu.Lock()
-		r.autoIsH1 = true
-		call.useH2 = false
-		r.autoDialing = nil
-		close(call.done)
-		r.autoMu.Unlock()
-	}()
+	if !tunnel && knownH1 {
+		return nil, nil, nil
+	}
 
 	select {
-	case <-call.done:
-		return call.useH2, call.cc, call.err
 	case <-ctx.Done():
-		return false, nil, ctx.Err()
+		return nil, nil, ctx.Err()
+	case conn := <-firstTunnel:
+		return conn, nil, nil
+	case <-call.done:
+		if tunnel && call.err == nil && call.cc == nil {
+			// H1 is exclusive. Negotiate this caller's socket independently.
+			return r.dialAutoConn(ctx)
+		}
+		return nil, call.cc, call.err
 	}
+}
+
+func (r *Relay) probeAutoConn(ctx context.Context, call *autoDialCall, firstTunnel chan<- *tls.Conn) {
+	h1, cc, err := r.dialAutoConn(r.closeCtx)
+	if h1 != nil {
+		if firstTunnel != nil {
+			select {
+			case firstTunnel <- h1:
+				h1 = nil // The initiating tunnel owns this socket.
+			case <-ctx.Done():
+			case <-r.closeCtx.Done():
+			}
+		}
+		if h1 != nil {
+			_ = h1.Close()
+		}
+	}
+	r.autoMu.Lock()
+	call.cc, call.err = cc, err
+	r.autoDialing = nil
+	close(call.done)
+	r.autoMu.Unlock()
+}
+
+func (r *Relay) dialAutoConn(ctx context.Context) (*tls.Conn, *http2.ClientConn, error) {
+	ctx, cancel := context.WithTimeout(ctx, defaultDialTimeout)
+	defer cancel()
+	stop := context.AfterFunc(r.closeCtx, cancel)
+	defer stop()
+	if err := r.closeCtx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	conn, err := r.dialUpstreamTLS(ctx, "h2", "http/1.1")
+	if err != nil {
+		return nil, nil, err
+	}
+	if conn.ConnectionState().NegotiatedProtocol == "h2" {
+		cc, err := r.h2.setConnFromTLS(conn)
+		if err != nil {
+			_ = conn.Close()
+			return nil, nil, err
+		}
+		r.autoMu.Lock()
+		r.autoH1Until = time.Time{}
+		r.autoMu.Unlock()
+		return nil, cc, nil
+	}
+	r.autoMu.Lock()
+	r.autoH1Until = time.Now().Add(r.upstreamTransport.IdleConnTimeout)
+	r.autoMu.Unlock()
+	return conn, nil, nil
 }
 
 // preferredConn selects a ready connection before sending any headers or body.
@@ -491,11 +501,11 @@ func (r *Relay) roundTripUpstream(outReq *http.Request) (*http.Response, Protoco
 		resp, err := r.roundTripH3(outReq)
 		return resp, ProtocolHTTP3, err
 	case ProtocolAuto:
-		useH2, cc, err := r.ensureAutoProtocol(outReq.Context())
+		_, cc, err := r.autoConn(outReq.Context(), false)
 		if err != nil {
 			return nil, ProtocolAuto, err
 		}
-		if !useH2 {
+		if cc == nil {
 			resp, err := r.upstreamTransport.RoundTrip(outReq)
 			return resp, ProtocolHTTP1, err
 		}
@@ -504,7 +514,7 @@ func (r *Relay) roundTripUpstream(outReq *http.Request) (*http.Response, Protoco
 		if err != nil && shouldEvictSharedConn(outReq.Context(), err) {
 			r.h2.detach(cc)
 			if !cc.CanTakeNewRequest() {
-				if useH2Retry, cc2, err2 := r.ensureAutoProtocol(outReq.Context()); err2 == nil && useH2Retry {
+				if _, cc2, err2 := r.autoConn(outReq.Context(), false); err2 == nil && cc2 != nil {
 					resp2, err3 := cc2.RoundTrip(outReq)
 					return resp2, ProtocolHTTP2, err3
 				}
@@ -719,19 +729,23 @@ func (r *Relay) openDirectTunnel(req *http.Request, target string) (net.Conn, er
 	return conn, nil
 }
 
-func (r *Relay) dialUpstreamTLS(ctx context.Context) (*tls.Conn, string, error) {
+func (r *Relay) dialUpstreamTLS(ctx context.Context, protocols ...string) (*tls.Conn, error) {
 	rawConn, err := dialUpstreamTCP(ctx, r.dialer, r.cfg.UpstreamAddr)
 	if err != nil {
-		return nil, "", fmt.Errorf("dial %s: %w", r.cfg.UpstreamAddr, err)
+		return nil, fmt.Errorf("dial %s: %w", r.cfg.UpstreamAddr, err)
 	}
 	tlsCtx, cancel := context.WithTimeout(ctx, tlsHandshakeTimeout)
 	defer cancel()
-	tlsConn := tls.Client(rawConn, r.upstreamTLSConf.Clone())
-	if err := tlsConn.HandshakeContext(tlsCtx); err != nil {
+	conn := tls.Client(rawConn, &tls.Config{
+		ServerName:         r.cfg.UpstreamURL.Hostname(),
+		InsecureSkipVerify: r.cfg.InsecureTLS, //nolint:gosec // user-controlled option for self-signed upstream certs
+		NextProtos:         protocols,
+	})
+	if err := conn.HandshakeContext(tlsCtx); err != nil {
 		_ = rawConn.Close()
-		return nil, "", fmt.Errorf("TLS handshake with %s: %w", r.cfg.UpstreamAddr, err)
+		return nil, fmt.Errorf("TLS handshake with %s: %w", r.cfg.UpstreamAddr, err)
 	}
-	return tlsConn, tlsConn.ConnectionState().NegotiatedProtocol, nil
+	return conn, nil
 }
 
 func (r *Relay) openUpstreamTunnel(req *http.Request, target string) (io.ReadWriteCloser, io.Reader, Protocol, error) {
@@ -760,25 +774,29 @@ func (r *Relay) openUpstreamTunnel(req *http.Request, target string) (io.ReadWri
 		t, err := r.openH3UpstreamTunnel(req.Context(), target)
 		return t, t, ProtocolHTTP3, err
 	case ProtocolAuto:
-		useH2, cc, err := r.ensureAutoProtocol(req.Context())
-		if err != nil {
-			return nil, nil, ProtocolAuto, err
-		}
-		if !useH2 {
-			rwc, rd, err := r.openHTTP1UpstreamTunnel(req, target)
-			return rwc, rd, ProtocolHTTP1, err
-		}
-		t, err := r.openH2TunnelOnConn(req, cc, target)
-		if err != nil && shouldEvictSharedConn(req.Context(), err) {
+		for attempt := 0; ; attempt++ {
+			h1, cc, err := r.autoConn(req.Context(), true)
+			if err != nil {
+				return nil, nil, ProtocolAuto, err
+			}
+			if h1 != nil {
+				rwc, rd, err := r.sendHTTP1Connect(h1, target)
+				return rwc, rd, ProtocolHTTP1, err
+			}
+			if cc == nil {
+				break // Plaintext HTTP upstream.
+			}
+
+			t, err := r.openH2TunnelOnConn(req, cc, target)
+			if !shouldEvictSharedConn(req.Context(), err) {
+				return t, t, ProtocolHTTP2, err
+			}
 			r.h2.detach(cc)
-			if !cc.CanTakeNewRequest() {
-				if useH2Retry, cc2, err2 := r.ensureAutoProtocol(req.Context()); err2 == nil && useH2Retry {
-					t2, err3 := r.openH2TunnelOnConn(req, cc2, target)
-					return t2, t2, ProtocolHTTP2, err3
-				}
+			if attempt > 0 || cc.CanTakeNewRequest() {
+				return t, t, ProtocolHTTP2, err
 			}
 		}
-		return t, t, ProtocolHTTP2, err
+		fallthrough
 	default:
 		rwc, rd, err := r.openHTTP1UpstreamTunnel(req, target)
 		return rwc, rd, ProtocolHTTP1, err
@@ -786,23 +804,18 @@ func (r *Relay) openUpstreamTunnel(req *http.Request, target string) (io.ReadWri
 }
 
 func (r *Relay) openHTTP1UpstreamTunnel(req *http.Request, target string) (io.ReadWriteCloser, io.Reader, error) {
-	rawConn, err := dialUpstreamTCP(req.Context(), r.dialer, r.cfg.UpstreamAddr)
+	if r.cfg.TransportURL.Scheme == "https" {
+		conn, err := r.dialUpstreamTLS(req.Context(), "http/1.1")
+		if err != nil {
+			return nil, nil, err
+		}
+		return r.sendHTTP1Connect(conn, target)
+	}
+	conn, err := dialUpstreamTCP(req.Context(), r.dialer, r.cfg.UpstreamAddr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dial %s: %w", r.cfg.UpstreamAddr, err)
 	}
-
-	upstreamConn := rawConn
-	if r.cfg.TransportURL.Scheme == "https" {
-		tlsCtx, cancel := context.WithTimeout(req.Context(), tlsHandshakeTimeout)
-		defer cancel()
-		tlsConn := tls.Client(rawConn, r.upstreamTLSConf.Clone())
-		if err := tlsConn.HandshakeContext(tlsCtx); err != nil {
-			_ = rawConn.Close()
-			return nil, nil, fmt.Errorf("TLS handshake with %s: %w", r.cfg.UpstreamAddr, err)
-		}
-		upstreamConn = tlsConn
-	}
-	return r.sendHTTP1Connect(upstreamConn, target)
+	return r.sendHTTP1Connect(conn, target)
 }
 
 func (r *Relay) sendHTTP1Connect(upstreamConn net.Conn, target string) (io.ReadWriteCloser, io.Reader, error) {

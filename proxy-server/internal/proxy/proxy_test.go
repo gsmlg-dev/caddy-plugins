@@ -658,6 +658,135 @@ func TestRelay_H2AndAutoUpstream(t *testing.T) {
 	}
 }
 
+func TestRelay_AutoHTTPReusesHTTP1DuringRediscovery(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, r.RemoteAddr)
+	}))
+	defer upstream.Close()
+
+	cfg, err := ParseUpstreamWithProtocol(upstream.URL, "auto", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay, err := NewRelay(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	localProxy := httptest.NewServer(relay)
+	defer localProxy.Close()
+	proxyURL, err := url.Parse(localProxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   3 * time.Second,
+	}
+	defer client.CloseIdleConnections()
+	get := func() string {
+		t.Helper()
+		resp, err := client.Get("http://target.example/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET returned %s: %s", resp.Status, body)
+		}
+		return string(body)
+	}
+	firstConn := get()
+	// New TLS handshakes will fail, but the first GET's connection is still usable.
+	if err := upstream.Listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	relay.autoMu.Lock()
+	relay.autoH1Until = time.Now().Add(-time.Second)
+	relay.autoMu.Unlock()
+	if secondConn := get(); secondConn != firstConn {
+		t.Errorf("HTTP/1.1 connection changed from %s to %s", firstConn, secondConn)
+	}
+}
+
+func TestRelay_AutoConnectRenegotiatesAfterHTTP1(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "expected CONNECT", http.StatusMethodNotAllowed)
+			return
+		}
+		fmt.Fprintln(w, r.Proto, r.RemoteAddr)
+	}))
+	var firstHandshake sync.Once
+	upstream.EnableHTTP2 = true
+	upstream.TLS = &tls.Config{
+		NextProtos: []string{"h2", "http/1.1"},
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			var h1Only *tls.Config
+			firstHandshake.Do(func() {
+				h1Only = upstream.TLS.Clone()
+				h1Only.NextProtos = []string{"http/1.1"}
+			})
+			return h1Only, nil
+		},
+	}
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	cfg, err := ParseUpstreamWithProtocol(upstream.URL, "auto", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay, err := NewRelay(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	localProxy := httptest.NewServer(relay)
+	defer localProxy.Close()
+
+	connect := func(wantProto string) string {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", localProxy.Listener.Addr().String(), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(conn, "CONNECT target.example:443 HTTP/1.1\r\nHost: target.example:443\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("CONNECT over %s returned %s", wantProto, resp.Status)
+		}
+		var proto, addr string
+		if _, err := fmt.Fscanln(br, &proto, &addr); err != nil {
+			t.Fatalf("read upstream connection details: %v", err)
+		}
+		if proto != wantProto {
+			t.Fatalf("upstream handled CONNECT over %s, want %s", proto, wantProto)
+		}
+		return addr
+	}
+
+	connect("HTTP/1.1")
+	firstH2 := connect("HTTP/2.0")
+	if secondH2 := connect("HTTP/2.0"); secondH2 != firstH2 {
+		t.Errorf("HTTP/2 connection changed from %s to %s", firstH2, secondH2)
+	}
+}
+
 func startMockH3Upstream(t *testing.T, expectedUser, expectedPass string) string {
 	t.Helper()
 	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(expectedUser+":"+expectedPass))
