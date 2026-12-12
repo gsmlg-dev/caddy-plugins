@@ -7,9 +7,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/quic-go/quic-go/http3"
 )
 
@@ -90,6 +93,30 @@ func TestServeConnectHTTP1BufferedData(t *testing.T) {
 	}
 }
 
+func streamEndpoint(t *testing.T, protocol string, handler http.HandlerFunc) (string, http.RoundTripper) {
+	t.Helper()
+	server := httptest.NewUnstartedServer(handler)
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	server.Client().Transport.(*http.Transport).TLSClientConfig.ServerName = "example.com"
+	transport := server.Client().Transport
+	if protocol == "h3" {
+		udp, err := net.ListenPacket("udp", server.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = udp.Close() })
+		quicServer := &http3.Server{TLSConfig: http3.ConfigureTLSConfig(server.TLS), Handler: handler}
+		go func() { _ = quicServer.Serve(udp) }()
+		t.Cleanup(func() { _ = quicServer.Close() })
+		h3 := &http3.Transport{TLSClientConfig: transport.(*http.Transport).TLSClientConfig.Clone()}
+		t.Cleanup(func() { _ = h3.Close() })
+		transport = h3
+	}
+	return server.URL, transport
+}
+
 func TestServeConnectMultiplexedStreams(t *testing.T) {
 	for _, tc := range []struct {
 		protocol string
@@ -106,30 +133,13 @@ func TestServeConnectMultiplexedStreams(t *testing.T) {
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				done <- serveConnect(w, r, upstream)
 			})
-			server := httptest.NewUnstartedServer(handler)
-			server.EnableHTTP2 = true
-			server.StartTLS()
-			defer server.Close()
-			transport := server.Client().Transport
-			if tc.protocol == "h3" {
-				udp, err := net.ListenPacket("udp", server.Listener.Addr().String())
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer udp.Close()
-				quicServer := &http3.Server{TLSConfig: http3.ConfigureTLSConfig(server.TLS), Handler: handler}
-				go func() { _ = quicServer.Serve(udp) }()
-				defer quicServer.Close()
-				h3 := &http3.Transport{TLSClientConfig: transport.(*http.Transport).TLSClientConfig.Clone()}
-				defer h3.Close()
-				transport = h3
-			}
+			endpoint, transport := streamEndpoint(t, tc.protocol, handler)
 
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			reader, writer := io.Pipe()
 			defer writer.Close()
-			req, err := http.NewRequestWithContext(ctx, http.MethodConnect, server.URL, reader)
+			req, err := http.NewRequestWithContext(ctx, http.MethodConnect, endpoint, reader)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -164,6 +174,13 @@ func TestServeConnectMultiplexedStreams(t *testing.T) {
 			origin.Close()
 			if tail, err := io.ReadAll(resp.Body); err != nil || string(tail) != "tail" {
 				t.Fatalf("response tail = %q, err = %v", tail, err)
+			}
+			// Once the response FIN arrives, finish the upload too. With a
+			// native QUIC half-close the request stream is still writable.
+			if tc.firstFIN == "origin" && tc.protocol == "h3" {
+				if err := writer.Close(); err != nil {
+					t.Fatal(err)
+				}
 			}
 			select {
 			case err := <-done:
@@ -204,4 +221,126 @@ func TestServeConnectCanceledStreamClosesOrigin(t *testing.T) {
 	if _, err := origin.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("origin connection still open: %v", err)
 	}
+}
+
+// A peer that has finished sending may still be waiting for a final upload.
+// H2 uses the negotiated response framing. QUIC can send FIN independently.
+func TestServeConnectUploadAfterOriginFIN(t *testing.T) {
+	for _, proto := range []string{"h2", "h3"} {
+		t.Run(proto, func(t *testing.T) {
+			upstream, origin := tunnelTCPPair(t)
+			done := make(chan error, 1)
+			endpoint, transport := streamEndpoint(t, proto, func(w http.ResponseWriter, r *http.Request) {
+				// Caddy's access logger wraps both the H2 and the H3 response writers.
+				done <- serveConnect(caddyhttp.NewResponseRecorder(w, nil, nil), r, upstream)
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			reader, writer := io.Pipe()
+			defer writer.Close()
+			req, err := http.NewRequestWithContext(ctx, http.MethodConnect, endpoint, reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = "target.test:443"
+			if proto == "h2" {
+				req.Header.Set("Proxy-Tunnel-Framing", "chunked")
+			}
+			resp, err := transport.RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			var download io.Reader = resp.Body
+			if proto == "h2" {
+				if resp.Header.Get("Proxy-Tunnel-Framing") != "chunked" {
+					t.Fatal("missing H2 framing acknowledgement")
+				}
+				download = httputil.NewChunkedReader(resp.Body)
+			}
+			if _, err := io.WriteString(origin, "ready"); err != nil {
+				t.Fatal(err)
+			}
+			if err := origin.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := io.ReadAll(download); err != nil || string(data) != "ready" {
+				t.Fatalf("download %q, err %v", data, err)
+			}
+			if _, err := io.WriteString(writer, "upload"); err != nil {
+				t.Fatal(err)
+			}
+			writer.Close()
+			if data, err := io.ReadAll(origin); err != nil || string(data) != "upload" {
+				t.Fatalf("upload %q, err %v", data, err)
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal("tunnel did not finish")
+			}
+		})
+	}
+}
+
+func TestServeConnectOriginResetAbortsStream(t *testing.T) {
+	for _, proto := range []string{"h2", "h3"} {
+		t.Run(proto, func(t *testing.T) {
+			upstream, origin := tunnelTCPPair(t)
+			endpoint, transport := streamEndpoint(t, proto, func(w http.ResponseWriter, r *http.Request) {
+				if err := serveConnect(w, r, upstream); err != nil {
+					t.Error(err)
+				}
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			reader, writer := io.Pipe()
+			defer writer.Close()
+			req, err := http.NewRequestWithContext(ctx, http.MethodConnect, endpoint, reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = "target.test:443"
+			resp, err := transport.RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if _, err := io.WriteString(origin, "partial"); err != nil {
+				t.Fatal(err)
+			}
+			readTunnelData(t, resp.Body, "partial")
+			if err := origin.(*net.TCPConn).SetLinger(0); err != nil {
+				t.Fatal(err)
+			}
+			origin.Close()
+			if _, err := io.ReadAll(resp.Body); err == nil || ctx.Err() != nil {
+				t.Fatalf("expected stream reset, got %v (context %v)", err, ctx.Err())
+			}
+		})
+	}
+}
+
+// After an H3 send FIN, request cancellation no longer watches the upload.
+// A peer that stops reading must not hold a blocked TCP write forever.
+func TestDrainUploadReleasesStalledWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, writer := io.Pipe()
+		defer writer.Close()
+		upstream, origin := net.Pipe()
+		defer origin.Close()
+		uploaded := make(chan struct{})
+		go func() {
+			defer close(uploaded)
+			if _, err := upstream.Write([]byte("blocked")); err == nil {
+				t.Error("unexpected successful write")
+			}
+		}()
+		synctest.Wait()
+		drainUpload(nil, uploaded, client, upstream, time.Minute)
+		<-uploaded
+	})
 }

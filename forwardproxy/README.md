@@ -65,6 +65,22 @@ curl --proxy-http2 --proxy https://proxy.example.com:443 \
 - CONNECT carries the application's TLS conversation with the destination.
   HTTP/2 and HTTP/3 each use one bidirectional stream per tunnel.
 
+### Tunnel shutdown
+
+HTTP/3 uses a QUIC FIN to finish the download independently of the upload.
+After that FIN, one minute without upload progress closes the remaining side.
+Go's HTTP/2 server cannot send END_STREAM while continuing to read a request.
+The relay and server therefore negotiate `Proxy-Tunnel-Framing: chunked` on
+H2 CONNECT. Only when both peers send this header does the response carry
+chunk-framed data. A zero chunk signals the end of the download while uploads
+can continue. This framing is internal to the tunnel.
+
+Standard H2 CONNECT clients still receive raw bytes. After the origin finishes
+sending, the proxy allows their uploads to drain until one second of inactivity.
+Clients that must see EOF before sending more data need H3 or the updated relay.
+H1 CONNECT uses the underlying connection for half-close support, so Caddy's
+access-log recorder does not count bytes transferred after hijacking.
+
 ## Existing deployments
 
 `proxy_server` from the [proxy-server package](../proxy-server/) shares this

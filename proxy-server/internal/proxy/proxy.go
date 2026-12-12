@@ -9,12 +9,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/gsmlg-dev/caddy-plugins/internal/proxywire"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"go.uber.org/zap"
@@ -638,7 +640,7 @@ func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
 	}
 
 	// Caddy middleware may wrap the underlying HTTP/1.1 ResponseWriter.
-	clientConn, clientRW, err := http.NewResponseController(w).Hijack()
+	clientConn, clientRW, err := proxywire.Hijack(w)
 	if err != nil {
 		_ = remotePeer.Close()
 		http.Error(w, fmt.Sprintf("hijack failed: %v", err), http.StatusInternalServerError)
@@ -875,6 +877,7 @@ func (r *Relay) openH2TunnelOnConn(req *http.Request, cc interface {
 		Header: make(http.Header),
 		Body:   pr,
 	}
+	connectReq.Header.Set(proxywire.TunnelFraming, proxywire.Chunked)
 	r.attachUpstreamAuth(connectReq)
 
 	timer := time.AfterFunc(defaultDialTimeout, cancel)
@@ -896,11 +899,11 @@ func (r *Relay) openH2TunnelOnConn(req *http.Request, cc interface {
 		return nil, &upstreamStatusError{status: resp.Status}
 	}
 
-	return &h2Tunnel{
-		r:      resp.Body,
-		w:      pw,
-		cancel: cancel,
-	}, nil
+	tunnel := &h2Tunnel{r: resp.Body, w: pw, cancel: cancel}
+	if proxywire.UsesChunks(resp.Header) {
+		tunnel.chunks = httputil.NewChunkedReader(resp.Body)
+	}
+	return tunnel, nil
 }
 
 func (r *Relay) openH3UpstreamTunnel(ctx context.Context, target string) (*h3Tunnel, error) {
@@ -977,13 +980,14 @@ func relayBidirectional(clientPeer io.ReadWriteCloser, clientReader io.Reader, r
 		defer wg.Done()
 		n, err := io.Copy(dst, src)
 		*counter = n
-		if err == nil {
-			if wc, ok := dst.(writeCloser); ok {
-				_ = wc.CloseWrite()
-				return
-			}
+		if wc, ok := dst.(writeCloser); err == nil && ok && wc.CloseWrite() == nil {
+			return
 		}
-		_ = dst.Close()
+		if conn, ok := dst.(net.Conn); ok && err != nil {
+			proxywire.Reset(conn)
+		} else {
+			_ = dst.Close()
+		}
 		_ = peer.Close()
 	}
 
@@ -991,12 +995,20 @@ func relayBidirectional(clientPeer io.ReadWriteCloser, clientReader io.Reader, r
 	go copySide(clientPeer, remoteReader, remotePeer, &rx)
 
 	wg.Wait()
+	if t, ok := remotePeer.(*h2Tunnel); ok && t.chunks != nil {
+		// A zero chunk ends only the download. Wait for the real END_STREAM
+		// before cancelling the H2 request, or queued upload bytes may be lost.
+		timer := time.AfterFunc(defaultDialTimeout, t.cancel)
+		_, _ = io.Copy(io.Discard, t.r)
+		timer.Stop()
+	}
 	_ = clientPeer.Close()
 	_ = remotePeer.Close()
 	return tx, rx
 }
 
 var hopByHopHeaders = []string{
+	proxywire.TunnelFraming,
 	"Connection",
 	"Keep-Alive",
 	"Proxy-Authenticate",

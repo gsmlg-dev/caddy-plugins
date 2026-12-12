@@ -694,13 +694,19 @@ func (p *h3Pool) close() {
 }
 
 type h2Tunnel struct {
+	chunks io.Reader
 	r      io.ReadCloser
 	w      *io.PipeWriter
 	cancel context.CancelFunc
 	once   sync.Once
 }
 
-func (t *h2Tunnel) Read(b []byte) (int, error)  { return t.r.Read(b) }
+func (t *h2Tunnel) Read(b []byte) (int, error) {
+	if t.chunks != nil {
+		return t.chunks.Read(b)
+	}
+	return t.r.Read(b)
+}
 func (t *h2Tunnel) Write(b []byte) (int, error) { return t.w.Write(b) }
 func (t *h2Tunnel) CloseWrite() error           { return t.w.Close() }
 

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
@@ -100,5 +101,75 @@ func TestRelayDoesNotReplayUncertainPost(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRelayTunnelOriginHalfClose(t *testing.T) {
+	for _, protocol := range []string{"h2", "h3"} {
+		t.Run(protocol, func(t *testing.T) {
+			received := make(chan string, 1)
+			relay := responseTestRelay(t, protocol, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodConnect {
+					t.Error("expected CONNECT")
+					w.WriteHeader(400)
+					return
+				}
+				if protocol == "h2" {
+					if r.Header.Get("Proxy-Tunnel-Framing") != "chunked" {
+						t.Error("missing framing offer")
+						w.WriteHeader(400)
+						return
+					}
+					w.Header().Set("Proxy-Tunnel-Framing", "chunked")
+					w.WriteHeader(200)
+					_, _ = io.WriteString(w, "5\r\nready\r\n0\r\n")
+					_ = http.NewResponseController(w).Flush()
+				} else {
+					w.WriteHeader(200)
+					stream := w.(http3.HTTPStreamer).HTTPStream()
+					_, _ = io.WriteString(stream, "ready")
+					_ = stream.Close()
+				}
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+				received <- string(data)
+			})
+			local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				relay.ServeHTTP(caddyhttp.NewResponseRecorder(w, nil, nil), r)
+			}))
+			defer local.Close()
+			c, err := net.DialTimeout("tcp", local.Listener.Addr().String(), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.WriteString(c, "CONNECT target.test:443 HTTP/1.1\r\nHost: target.test:443\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(c)
+			if err != nil || string(data) != "HTTP/1.1 200 Connection Established\r\n\r\nready" {
+				t.Fatalf("download=%q err=%v", data, err)
+			}
+			// Cover more than one HTTP/2 frame: returning from Pipe.Write doesn't
+			// guarantee those bytes have reached the peer yet.
+			upload := strings.Repeat("x", 100*1024)
+			if _, err := io.WriteString(c, upload); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case got := <-received:
+				if got != upload {
+					t.Errorf("received %d/%d bytes", len(got), len(upload))
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("upload did not finish")
+			}
+		})
 	}
 }
