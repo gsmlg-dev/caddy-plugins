@@ -1,0 +1,14 @@
+https://, proxy.example.com, web.example.com {
+	route {
+		proxy_server proxy.example.com {
+			basic_auth {env.PROXY_USER} {env.PROXY_PASSWORD}
+		}
+
+		@web {
+			host web.example.com
+			expression `{http.request.tls.server_name} == "web.example.com"`
+		}
+		respond @web "Web site" 200
+		respond 404
+	}
+}

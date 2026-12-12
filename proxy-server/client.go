@@ -1,0 +1,181 @@
+// Package proxyserver integrates the gsmlg-ci/proxy-server relay with Caddy.
+package proxyserver
+
+import (
+	"errors"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+
+	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/gsmlg-dev/caddy-plugins/proxy-server/internal/proxy"
+)
+
+func init() {
+	caddy.RegisterModule(Client{})
+	httpcaddyfile.RegisterHandlerDirective("proxy_client", func(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
+		var client Client
+		return &client, client.UnmarshalCaddyfile(h.Dispenser)
+	})
+	httpcaddyfile.RegisterDirectiveOrder("proxy_client", httpcaddyfile.Before, "respond")
+}
+
+// Client accepts HTTP/1.1 proxy requests from local applications. It multiplexes
+// requests to an h3:// upstream on a shared QUIC connection.
+type Client struct {
+	Upstream   string `json:"upstream"`
+	Protocol   string `json:"protocol,omitempty"`
+	Username   string `json:"username,omitempty"`
+	Password   string `json:"password,omitempty"`
+	TunnelHTTP bool   `json:"tunnel_http,omitempty"`
+
+	PACRouting bool   `json:"pac_routing,omitempty"`
+	GFWList    string `json:"gfwlist,omitempty"`
+	Domains    string `json:"domains,omitempty"`
+	NoProxy    string `json:"noproxy,omitempty"`
+
+	relay *proxy.Relay
+}
+
+func (Client) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{ID: "http.handlers.proxy_client", New: func() caddy.Module { return new(Client) }}
+}
+
+func (c *Client) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+	d.Next()
+	if d.NextArg() {
+		return d.ArgErr()
+	}
+	for nesting := d.Nesting(); d.NextBlock(nesting); {
+		switch d.Val() {
+		case "upstream":
+			if !d.AllArgs(&c.Upstream) {
+				return d.ArgErr()
+			}
+		case "basic_auth":
+			if !d.AllArgs(&c.Username, &c.Password) || c.Username == "" || c.Password == "" {
+				return d.Err("basic_auth requires a username and password")
+			}
+		case "protocol":
+			if !d.AllArgs(&c.Protocol) {
+				return d.ArgErr()
+			}
+		case "pac_routing", "tunnel_http":
+			setting := &c.PACRouting
+			if d.Val() == "tunnel_http" {
+				setting = &c.TunnelHTTP
+			}
+			switch args := d.RemainingArgs(); {
+			case len(args) == 0, len(args) == 1 && args[0] == "true":
+				*setting = true
+			case len(args) == 1 && args[0] == "false":
+				*setting = false
+			default:
+				return d.Err("expected true or false")
+			}
+		case "gfwlist":
+			if !d.AllArgs(&c.GFWList) {
+				return d.ArgErr()
+			}
+		case "domains":
+			if !d.AllArgs(&c.Domains) {
+				return d.ArgErr()
+			}
+		case "noproxy":
+			if !d.AllArgs(&c.NoProxy) {
+				return d.ArgErr()
+			}
+		default:
+			return d.Errf("unknown proxy_client option %q", d.Val())
+		}
+	}
+	return nil
+}
+
+func (c *Client) upstreamConfig() (*proxy.Config, error) {
+	repl := caddy.NewReplacer()
+	addr, err := repl.ReplaceOrErr(c.Upstream, true, true)
+	if err != nil {
+		return nil, errors.New("upstream contains an unresolved placeholder")
+	}
+	u, err := url.Parse(addr)
+	if err != nil || u.Hostname() == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("upstream must be a proxy URL with a hostname and optional port")
+	}
+	if c.Username != "" || c.Password != "" {
+		if u.User != nil {
+			return nil, errors.New("configure credentials in basic_auth or the upstream URL only")
+		}
+		user, pass, err := resolveCredentials(c.Username, c.Password)
+		if err != nil {
+			return nil, err
+		}
+		u.User = url.UserPassword(user, pass)
+	}
+	cfg, err := proxy.ParseUpstreamWithProtocol(u.String(), c.Protocol, false)
+	if err != nil {
+		// The parser can include URL components in its errors.
+		return nil, errors.New("upstream requires a compatible http, https, h2, or h3 URL and protocol")
+	}
+	cfg.TunnelHTTP = c.TunnelHTTP
+	return cfg, nil
+}
+
+func resolveCredentials(username, password string) (string, string, error) {
+	repl := caddy.NewReplacer()
+	user, userErr := repl.ReplaceOrErr(username, true, true)
+	pass, passErr := repl.ReplaceOrErr(password, true, true)
+	if userErr != nil || passErr != nil || user == "" || pass == "" || strings.Contains(user, ":") {
+		return "", "", errors.New("basic_auth requires a nonempty username without a colon and a nonempty password")
+	}
+	return user, pass, nil
+}
+
+func (c *Client) Provision(ctx caddy.Context) error {
+	cfg, err := c.upstreamConfig()
+	if err != nil {
+		return err
+	}
+
+	opts := []proxy.Option{proxy.WithLogger(ctx.Logger())}
+	if c.PACRouting {
+		matcher := newRules(c.GFWList, c.Domains, c.NoProxy, "")
+		if _, err := matcher.ensureLoaded(); err != nil {
+			return err
+		}
+		opts = append(opts, proxy.WithMatcher(matcher))
+	}
+
+	c.relay, err = proxy.NewRelay(cfg, opts...)
+	return err
+}
+
+func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	if r.Method != http.MethodConnect && !r.URL.IsAbs() {
+		return next.ServeHTTP(w, r)
+	}
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil || !peer.Addr().Unmap().IsLoopback() {
+		return caddyhttp.Error(http.StatusForbidden, errors.New("proxy_client requires a loopback peer"))
+	}
+	c.relay.ServeHTTP(w, r)
+	return nil
+}
+
+func (c *Client) Cleanup() error {
+	if c.relay != nil {
+		c.relay.Close()
+	}
+	return nil
+}
+
+var (
+	_ caddy.Provisioner           = (*Client)(nil)
+	_ caddy.CleanerUpper          = (*Client)(nil)
+	_ caddyfile.Unmarshaler       = (*Client)(nil)
+	_ caddyhttp.MiddlewareHandler = (*Client)(nil)
+)

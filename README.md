@@ -13,8 +13,9 @@ GSMLG's Caddy plugins, maintained in one Go module with independently selectable
 | Proxy dump | [proxydump](proxydump/) | `http.handlers.reverse_proxy_dump` | Bounded request/response capture for proxy debugging |
 | Route53 | [dns/route53](dns/route53/) | `dns.providers.route53` | Route53 DNS provider for ACME DNS challenges |
 | IP Location | [ip-location](ip-location/) | `ip_location`, `http.handlers.ip_location` | Match and log client locations using a shared, automatically updated DB-IP database or a local MMDB |
+| Proxy server | [proxy-server](proxy-server/) | `http.handlers.proxy_client`, `http.handlers.proxy_pac`, `http.handlers.proxy_server` | Local HTTP and CONNECT relay, PAC rules, and a TLS SNI-selected remote proxy with HTTP/3 support |
 
-Each plugin can be selected separately. The [all](all/) package imports all seven.
+Each plugin can be selected separately. The [all](all/) package imports all eight.
 
 Each plugin's README describes its configuration and inherited limitations.
 Migration does not imply a new production-readiness or external-service audit.
