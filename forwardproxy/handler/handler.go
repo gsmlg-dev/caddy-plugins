@@ -1,0 +1,220 @@
+// Package handler implements the forwarding shared by the forward_proxy and
+// proxy_server directives. Importing it registers neither directive.
+package handler
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/caddyserver/caddy/v2"
+	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"golang.org/x/net/idna"
+)
+
+// Account configures a proxy Basic authentication identity. Caddy placeholders
+// are expanded when the server is provisioned.
+type Account struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+// Handler accepts forward proxy requests on one TLS server name. The request
+// authority contains the destination, including for HTTP/3 CONNECT.
+type Handler struct {
+	Domain    string    `json:"domain"`
+	Accounts  []Account `json:"accounts,omitempty"`
+	Username  string    `json:"username,omitempty"`
+	Password  string    `json:"password,omitempty"`
+	Ports     []int     `json:"ports,omitempty"`
+	Protocols []string  `json:"protocols,omitempty"`
+
+	sni         string
+	versions    map[int]bool
+	credentials [][sha256.Size]byte
+	egress      *egressDialer
+	transport   *http.Transport
+}
+
+func (Handler) CaddyModule() caddy.ModuleInfo {
+	return caddy.ModuleInfo{ID: "http.handlers.forward_proxy", New: func() caddy.Module { return new(Handler) }}
+}
+
+func (s *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+	d.Next()
+	if !d.AllArgs(&s.Domain) {
+		return d.Err("forward proxy requires its TLS domain name")
+	}
+	for nesting := d.Nesting(); d.NextBlock(nesting); {
+		switch d.Val() {
+		case "basic_auth":
+			var a Account
+			if !d.AllArgs(&a.Username, &a.Password) || a.Username == "" || a.Password == "" {
+				return d.Err("basic_auth requires a username and password")
+			}
+			s.Accounts = append(s.Accounts, a)
+		case "ports":
+			args := d.RemainingArgs()
+			if len(args) == 0 {
+				return d.ArgErr()
+			}
+			for _, arg := range args {
+				port, err := strconv.Atoi(arg)
+				if err != nil || port < 1 || port > 65535 {
+					return d.Err("ports must be between 1 and 65535")
+				}
+				s.Ports = append(s.Ports, port)
+			}
+		case "protocols":
+			if s.Protocols != nil {
+				return d.Err("protocols can only be specified once")
+			}
+			s.Protocols = d.RemainingArgs()
+			if _, err := proxyHTTPVersions(s.Protocols); err != nil {
+				return d.Err(err.Error())
+			}
+		default:
+			return d.Errf("unknown forward proxy option %q", d.Val())
+		}
+	}
+	if len(s.Accounts) == 0 {
+		return d.Err("forward proxy requires basic_auth")
+	}
+	return nil
+}
+
+func proxyHTTPVersions(protocols []string) (map[int]bool, error) {
+	if len(protocols) == 0 {
+		return nil, errors.New("protocols requires at least one of h1, h2, h3")
+	}
+	major := map[string]int{"h1": 1, "h2": 2, "h3": 3}
+	versions := make(map[int]bool, len(protocols))
+	for _, protocol := range protocols {
+		version, ok := major[protocol]
+		if !ok {
+			return nil, fmt.Errorf("unknown proxy protocol %q (expected h1, h2, or h3)", protocol)
+		}
+		if versions[version] {
+			return nil, fmt.Errorf("duplicate proxy protocol %q", protocol)
+		}
+		versions[version] = true
+	}
+	return versions, nil
+}
+
+// ResolveCredentials expands Caddy placeholders for proxy Basic authentication.
+func ResolveCredentials(username, password string) (string, string, error) {
+	repl := caddy.NewReplacer()
+	user, userErr := repl.ReplaceOrErr(username, true, true)
+	pass, passErr := repl.ReplaceOrErr(password, true, true)
+	if userErr != nil || passErr != nil || user == "" || pass == "" || strings.Contains(user, ":") {
+		return "", "", errors.New("basic_auth requires a nonempty username without a colon and a nonempty password")
+	}
+	return user, pass, nil
+}
+
+func (s *Handler) Provision(_ caddy.Context) error {
+	domain, err := idna.Lookup.ToASCII(strings.TrimSuffix(s.Domain, "."))
+	if err != nil || domain == "" || net.ParseIP(domain) != nil || strings.Contains(domain, "..") || strings.HasPrefix(domain, ".") {
+		return errors.New("forward proxy requires a single DNS name for TLS SNI")
+	}
+	s.sni = domain
+	protocols := s.Protocols
+	if protocols == nil {
+		protocols = []string{"h3", "h2"}
+	}
+	s.versions, err = proxyHTTPVersions(protocols)
+	if err != nil {
+		return err
+	}
+	accounts := s.Accounts
+	if s.Username != "" || s.Password != "" {
+		accounts = append([]Account{{Username: s.Username, Password: s.Password}}, accounts...)
+	}
+	if len(accounts) == 0 {
+		return errors.New("forward proxy requires at least one account")
+	}
+	names := make(map[string]bool, len(accounts))
+	s.credentials = make([][sha256.Size]byte, 0, len(accounts))
+	for _, a := range accounts {
+		user, pass, err := ResolveCredentials(a.Username, a.Password)
+		if err != nil {
+			return err
+		}
+		if names[user] {
+			return errors.New("duplicate proxy username")
+		}
+		names[user] = true
+		encoded := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+		s.credentials = append(s.credentials, sha256.Sum256([]byte(encoded)))
+	}
+
+	ports := s.Ports
+	if len(ports) == 0 {
+		ports = []int{80, 443}
+	}
+	for _, port := range ports {
+		if port < 1 || port > 65535 {
+			return errors.New("ports must be between 1 and 65535")
+		}
+	}
+	s.egress = newEgressDialer(ports)
+	// Both HTTP requests and CONNECT use the same destination policy. No
+	// environment proxy can interpose a second, unchecked destination dial.
+	s.transport = &http.Transport{
+		DialContext:           s.egress.dialContext,
+		DisableCompression:    true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   10,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+	return nil
+}
+
+func (s *Handler) Cleanup() error {
+	if s.transport != nil {
+		s.transport.CloseIdleConnections()
+	}
+	return nil
+}
+
+func (s *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	if r.TLS == nil || !strings.EqualFold(r.TLS.ServerName, s.sni) {
+		return next.ServeHTTP(w, r)
+	}
+	if !s.versions[r.ProtoMajor] {
+		return caddyhttp.Error(http.StatusHTTPVersionNotSupported, errors.New("HTTP version is disabled for this proxy"))
+	}
+	scheme, token, _ := strings.Cut(r.Header.Get("Proxy-Authorization"), " ")
+	digest := sha256.Sum256([]byte(token))
+	matched := 0
+	for _, credential := range s.credentials {
+		matched |= subtle.ConstantTimeCompare(digest[:], credential[:])
+	}
+	if !strings.EqualFold(scheme, "Basic") || matched != 1 {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="Caddy forward proxy"`)
+		return caddyhttp.Error(http.StatusProxyAuthRequired, errors.New("proxy authentication required"))
+	}
+
+	if r.Method == http.MethodConnect {
+		return s.connect(w, r)
+	}
+	return s.forwardHTTP(w, r, next)
+}
+
+var (
+	_ caddy.CleanerUpper          = (*Handler)(nil)
+	_ caddy.Provisioner           = (*Handler)(nil)
+	_ caddyfile.Unmarshaler       = (*Handler)(nil)
+	_ caddyhttp.MiddlewareHandler = (*Handler)(nil)
+)

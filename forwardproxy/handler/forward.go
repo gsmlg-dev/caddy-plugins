@@ -1,0 +1,96 @@
+package handler
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+)
+
+// HTTP/1 proxies receive an absolute URI. HTTP/2 and HTTP/3 expose the
+// destination in :authority (Request.Host), separate from the TLS SNI.
+func destination(r *http.Request) (*url.URL, error) {
+	authority := r.URL.Host
+	if authority == "" {
+		authority = r.Host
+	}
+	target, err := url.Parse("http://" + authority)
+	if err != nil || target.Hostname() == "" || target.Host != authority ||
+		strings.HasSuffix(authority, ":") || r.URL.User != nil || r.URL.Opaque != "" || r.URL.Fragment != "" {
+		return nil, caddyhttp.Error(http.StatusBadRequest, errors.New("invalid proxy destination"))
+	}
+	return target, nil
+}
+
+func (s *Handler) connect(w http.ResponseWriter, r *http.Request) error {
+	target, err := destination(r)
+	if err != nil {
+		return err
+	}
+	if target.Port() == "" || r.URL.Scheme != "" || r.URL.Path != "" || r.URL.RawQuery != "" {
+		return caddyhttp.Error(http.StatusBadRequest, errors.New("CONNECT requires a host and port"))
+	}
+	conn, err := s.egress.dialContext(r.Context(), "tcp", target.Host)
+	if err != nil {
+		return destinationError(err)
+	}
+	return serveConnect(w, r, conn)
+}
+
+func (s *Handler) forwardHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	target, err := destination(r)
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(strings.TrimSuffix(target.Hostname(), "."), s.sni) {
+		// An authenticated request for the proxy site itself belongs to the
+		// site's remaining handlers. Never hand them proxy credentials.
+		site := r.Clone(r.Context())
+		site.Header.Del("Proxy-Authorization")
+		return next.ServeHTTP(w, site)
+	}
+	switch r.URL.Scheme {
+	case "", "http":
+	case "https":
+		target.Scheme = "https"
+	default:
+		return caddyhttp.Error(http.StatusBadRequest, errors.New("unsupported proxy URL scheme"))
+	}
+
+	// Reuse the standard HTTP streaming and hop-by-hop header handling.
+	// Only the destination changes per request. The transport and its
+	// connection pool live for the lifetime of this Caddy handler.
+	var forwardErr error
+	proxy := httputil.ReverseProxy{
+		Transport: s.transport,
+		Rewrite: func(p *httputil.ProxyRequest) {
+			p.Out.URL.Scheme = target.Scheme
+			p.Out.URL.Host = target.Host
+			p.Out.Host = target.Host
+			p.Out.URL.RawQuery = p.In.URL.RawQuery
+			p.Out.RequestURI = ""
+			p.Out.Header.Add("Via", fmt.Sprintf("%d.%d caddy", p.In.ProtoMajor, p.In.ProtoMinor))
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			w.Header().Del("Server")
+			resp.Header.Add("Via", fmt.Sprintf("%d.%d caddy", resp.ProtoMajor, resp.ProtoMinor))
+			return nil
+		},
+		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, err error) {
+			forwardErr = destinationError(err)
+		},
+	}
+	proxy.ServeHTTP(w, r)
+	return forwardErr
+}
+
+func destinationError(err error) error {
+	if errors.Is(err, errDestinationDenied) {
+		return caddyhttp.Error(http.StatusForbidden, errDestinationDenied)
+	}
+	return caddyhttp.Error(http.StatusBadGateway, err)
+}

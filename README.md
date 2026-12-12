@@ -13,9 +13,10 @@ GSMLG's Caddy plugins, maintained in one Go module with independently selectable
 | Proxy dump | [proxydump](proxydump/) | `http.handlers.reverse_proxy_dump` | Bounded request/response capture for proxy debugging |
 | Route53 | [dns/route53](dns/route53/) | `dns.providers.route53` | Route53 DNS provider for ACME DNS challenges |
 | IP Location | [ip-location](ip-location/) | `ip_location`, `http.handlers.ip_location` | Match and log client locations using a shared, automatically updated DB-IP database or a local MMDB |
+| Forward proxy | [forwardproxy](forwardproxy/) | `http.handlers.forward_proxy` | Authenticated forward proxy with HTTP/3 and HTTP/2, TLS SNI routing, and destination checks |
 | Proxy server | [proxy-server](proxy-server/) | `http.handlers.proxy_client`, `http.handlers.proxy_pac`, `http.handlers.proxy_server` | Local HTTP and CONNECT relay, PAC rules, and a TLS SNI-selected remote proxy with HTTP/3 support |
 
-Each plugin can be selected separately. The [all](all/) package imports all eight.
+Each plugin can be selected separately. The [all](all/) package imports all nine.
 
 Each plugin's README describes its configuration and inherited limitations.
 Migration does not imply a new production-readiness or external-service audit.
@@ -59,7 +60,10 @@ them directly and do not require a frontend build.
 
 Do not combine an original plugin package with its migrated replacement in one
 Caddy binary: they retain the same Caddy module IDs. This also applies to the
-upstream Route53 plugin and this repository's Route53 package.
+upstream Route53 plugin and this repository's Route53 package. The standalone
+`forwardproxy` package registers `forward_proxy`, which also belongs to
+`github.com/caddyserver/forwardproxy`. Select one implementation per binary.
+The [forward proxy guide](forwardproxy/) describes the configuration differences.
 
 ## Development and verification
 

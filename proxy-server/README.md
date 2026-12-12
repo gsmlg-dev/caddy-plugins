@@ -37,16 +37,32 @@ listener conflicts with forward proxy requests to other hosts.
 `basic_auth` to configure multiple accounts with distinct usernames. Runtime
 placeholders such as `{env.PROXY_PASSWORD}` keep resolved credentials out of
 the adapted JSON. Requests without valid proxy credentials receive 407. The
-handler delegates HTTP and CONNECT to Caddy's forwardproxy with target-address
-checks on DNS results, and accepts destination TCP ports 80 and 443 by default.
-Use `ports 80 443 8443` to replace the list. Run the remote with direct egress:
-ordinary HTTP requests that would select an environment-provided proxy are
-rejected so the destination checks apply to the actual origin.
+handler uses this repository's [forward proxy implementation](../forwardproxy/)
+for HTTP and CONNECT. Both paths dial checked public IP addresses directly
+and ignore proxy environment variables. Destination ports default to 80 and
+443. Use `ports 80 443 8443` to replace the list.
+
+The `proxy-server` build registers `proxy_server`, `proxy_client` and `proxy_pac`.
+For a standalone `forward_proxy` directive, build the `forwardproxy` package.
+Existing `proxy_server` configurations continue to accept HTTP/1.1 when
+`protocols` is omitted. The standalone directive defaults to H3 and H2.
 
 An existing Caddy HTTPS forward proxy that supports HTTP/3 and Basic proxy
 authentication can also serve as the upstream. A host that already routes
 TCP and UDP 443 by SNI can keep that routing and terminate the proxy domain on
 its own Caddy listener.
+
+The remote `proxy_server` also works on its own with compatible HTTPS proxy
+clients. Set `protocols h3 h2` to accept HTTP/3 and HTTP/2 for the proxy
+domain. An HTTP/1.1 proxy request then receives 505. The policy applies to
+this handler, so other SNI sites keep their own protocol settings. Omitting
+`protocols` preserves the existing behavior. For example, to connect
+directly over HTTP/2 with curl and enter the proxy password at the prompt:
+
+```sh
+curl --proxy-http2 --proxy https://proxy.example.com:443 \
+  --proxy-user alice https://example.org/
+```
 
 ## Local
 

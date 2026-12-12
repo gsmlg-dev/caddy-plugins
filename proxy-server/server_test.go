@@ -23,6 +23,7 @@ func TestProxyServerAdapter(t *testing.T) {
 		basic_auth {env.RELAY_TEST_USER} {env.RELAY_TEST_PASSWORD}
 		basic_auth second {env.RELAY_TEST_PASSWORD_TWO}
 		ports 80 443 8080
+		protocols h3 h2
 	}
 }`
 	t.Setenv("RELAY_TEST_PASSWORD", "only-at-runtime")
@@ -58,8 +59,8 @@ func TestProxyServerAdapter(t *testing.T) {
 			for _, h := range route.Handle {
 				if h.Handler == "proxy_server" {
 					found = true
-					if h.Domain != "proxy.example.test" || !slices.Equal(h.Accounts, wantAccounts) || !slices.Equal(h.Ports, []int{80, 443, 8080}) {
-						t.Fatal("proxy_server account placeholders, domain or ports changed during adaptation")
+					if h.Domain != "proxy.example.test" || !slices.Equal(h.Accounts, wantAccounts) || !slices.Equal(h.Ports, []int{80, 443, 8080}) || !slices.Equal(h.Protocols, []string{"h3", "h2"}) {
+						t.Fatal("proxy_server account placeholders, domain, ports or protocols changed during adaptation")
 					}
 				}
 			}
@@ -75,6 +76,10 @@ func TestProxyServerAdapter(t *testing.T) {
 		strings.Replace(input, "proxy_server proxy.example.test", "proxy_server", 1),
 		strings.Replace(input, "basic_auth {env.RELAY_TEST_USER} {env.RELAY_TEST_PASSWORD}", "basic_auth only-user", 1),
 		strings.Replace(input, "ports 80 443 8080", "ports 70000", 1),
+		strings.Replace(input, "protocols h3 h2", "protocols", 1),
+		strings.Replace(input, "protocols h3 h2", "protocols auto", 1),
+		strings.Replace(input, "protocols h3 h2", "protocols h3 h3", 1),
+		strings.Replace(input, "protocols h3 h2", "protocols h3\n\t\tprotocols h2", 1),
 	} {
 		if _, _, err := adapter.Adapt([]byte(bad), nil); err == nil {
 			t.Error("expected invalid proxy_server directive to fail")
@@ -95,10 +100,62 @@ func TestProxyServerRejectsInvalidConfiguration(t *testing.T) {
 		{Domain: "127.0.0.1", Username: "user", Password: "test"},
 		{Domain: "example.test", Username: "user", Password: "{env.RELAY_EMPTY_VAR}"},
 		{Domain: "example.test", Username: "user", Password: "test", Ports: []int{-1}},
+		{Domain: "example.test", Username: "user", Password: "test", Protocols: []string{}},
+		{Domain: "example.test", Username: "user", Password: "test", Protocols: []string{"auto"}},
+		{Domain: "example.test", Username: "user", Password: "test", Protocols: []string{"h3", "h3"}},
 	} {
 		if err := s.Provision(caddy.Context{}); err == nil {
 			t.Error("expected invalid JSON configuration to fail")
 		}
+	}
+}
+
+func TestProxyServerProtocolFilter(t *testing.T) {
+	const domain = "proxy.example.test"
+	// 407 shows that an allowed request reached authentication. 505
+	// must be returned before authentication or forwarding.
+	for _, tc := range []struct {
+		name      string
+		protocols []string
+		major     int
+		sni       string
+		want      int
+	}{
+		{"default h1", nil, 1, domain, 407},
+		{"default h2", nil, 2, domain, 407},
+		{"default h3", nil, 3, domain, 407},
+		{"h3 accepts h3", []string{"h3"}, 3, domain, 407},
+		{"h3 rejects h2", []string{"h3"}, 2, domain, 505},
+		{"h2 accepts h2", []string{"h2"}, 2, domain, 407},
+		{"h2 rejects h3", []string{"h2"}, 3, domain, 505},
+		{"h3 h2 rejects h1", []string{"h3", "h2"}, 1, domain, 505},
+		{"h1 accepts h1", []string{"h1"}, 1, domain, 407},
+		{"other SNI still serves h1", []string{"h3"}, 1, "web.example.test", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := Server{Domain: domain, Username: "user", Password: "test", Protocols: tc.protocols}
+			if err := s.Provision(caddy.Context{}); err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest(http.MethodConnect, "destination.example.test:443", nil)
+			r.TLS = &tls.ConnectionState{ServerName: tc.sni}
+			r.ProtoMajor = tc.major
+			calledNext := false
+			err := s.ServeHTTP(httptest.NewRecorder(), r, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error {
+				calledNext = true
+				return nil
+			}))
+			if tc.want == 0 {
+				if !calledNext || err != nil {
+					t.Fatalf("expected next handler, got calledNext=%v, err=%v", calledNext, err)
+				}
+				return
+			}
+			var status caddyhttp.HandlerError
+			if calledNext || !errors.As(err, &status) || status.StatusCode != tc.want {
+				t.Fatalf("got calledNext=%v, err=%v, want HTTP %d", calledNext, err, tc.want)
+			}
+		})
 	}
 }
 

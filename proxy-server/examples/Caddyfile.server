@@ -1,6 +1,7 @@
 https://, proxy.example.com, web.example.com {
 	route {
 		proxy_server proxy.example.com {
+			protocols h3 h2
 			basic_auth {env.PROXY_USER} {env.PROXY_PASSWORD}
 		}
 

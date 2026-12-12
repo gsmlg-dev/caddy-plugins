@@ -12,6 +12,7 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/gsmlg-dev/caddy-plugins/forwardproxy/handler"
 	"github.com/gsmlg-dev/caddy-plugins/proxy-server/internal/proxy"
 )
 
@@ -115,7 +116,7 @@ func (c *Client) upstreamConfig() (*proxy.Config, error) {
 		if u.User != nil {
 			return nil, errors.New("configure credentials in basic_auth or the upstream URL only")
 		}
-		user, pass, err := resolveCredentials(c.Username, c.Password)
+		user, pass, err := handler.ResolveCredentials(c.Username, c.Password)
 		if err != nil {
 			return nil, err
 		}
@@ -128,16 +129,6 @@ func (c *Client) upstreamConfig() (*proxy.Config, error) {
 	}
 	cfg.TunnelHTTP = c.TunnelHTTP
 	return cfg, nil
-}
-
-func resolveCredentials(username, password string) (string, string, error) {
-	repl := caddy.NewReplacer()
-	user, userErr := repl.ReplaceOrErr(username, true, true)
-	pass, passErr := repl.ReplaceOrErr(password, true, true)
-	if userErr != nil || passErr != nil || user == "" || pass == "" || strings.Contains(user, ":") {
-		return "", "", errors.New("basic_auth requires a nonempty username without a colon and a nonempty password")
-	}
-	return user, pass, nil
 }
 
 func (c *Client) Provision(ctx caddy.Context) error {

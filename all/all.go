@@ -4,6 +4,7 @@ package all
 import (
 	_ "github.com/gsmlg-dev/caddy-plugins/adminui"
 	_ "github.com/gsmlg-dev/caddy-plugins/dns/route53"
+	_ "github.com/gsmlg-dev/caddy-plugins/forwardproxy"
 	_ "github.com/gsmlg-dev/caddy-plugins/handlerplugin"
 	_ "github.com/gsmlg-dev/caddy-plugins/ip-location"
 	_ "github.com/gsmlg-dev/caddy-plugins/oauth2"
