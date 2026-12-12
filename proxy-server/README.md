@@ -94,6 +94,11 @@ upstream protocol as `proto=h3` or `proto=h2` for both GET and CONNECT.
 Inside an HTTPS CONNECT tunnel the application negotiates TLS with the
 destination independently.
 
+Once a native H2 or H3 request has been submitted, the relay does not resend
+it on a new connection after an uncertain failure. A 502 in this case does
+not establish whether the origin processed the request. The next request
+can use a new connection.
+
 For a fixed H3 upstream that accepts only CONNECT, add `tunnel_http` to
 `proxy_client`. Ordinary HTTP then travels inside an authenticated H3
 CONNECT stream to the origin's port. The relay reuses these connections

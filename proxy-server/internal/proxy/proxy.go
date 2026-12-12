@@ -470,6 +470,8 @@ func (r *Relay) preferredConn(ctx context.Context) (*http3.ClientConn, *http2.Cl
 	return nil, h2, nil
 }
 
+// A failed request may already have executed at the origin. Retire failed
+// connections for the next request without replaying this request or its body.
 func (r *Relay) roundTripUpstream(outReq *http.Request) (*http.Response, Protocol, error) {
 	switch r.cfg.Protocol {
 	case ProtocolPreferHTTP3:
@@ -513,12 +515,6 @@ func (r *Relay) roundTripUpstream(outReq *http.Request) (*http.Response, Protoco
 		resp, err := cc.RoundTrip(outReq)
 		if err != nil && shouldEvictSharedConn(outReq.Context(), err) {
 			r.h2.detach(cc)
-			if !cc.CanTakeNewRequest() {
-				if _, cc2, err2 := r.autoConn(outReq.Context(), false); err2 == nil && cc2 != nil {
-					resp2, err3 := cc2.RoundTrip(outReq)
-					return resp2, ProtocolHTTP2, err3
-				}
-			}
 		}
 		return resp, ProtocolHTTP2, err
 	default:
@@ -542,11 +538,6 @@ func (r *Relay) roundTripH2(outReq *http.Request) (*http.Response, error) {
 	resp, err := cc.RoundTrip(outReq)
 	if err != nil && shouldEvictSharedConn(outReq.Context(), err) {
 		r.h2.detach(cc)
-		if !cc.CanTakeNewRequest() {
-			if cc2, err2 := r.h2.getConn(outReq.Context()); err2 == nil {
-				return cc2.RoundTrip(outReq)
-			}
-		}
 	}
 	return resp, err
 }
@@ -570,11 +561,6 @@ func (r *Relay) roundTripH3(outReq *http.Request) (*http.Response, error) {
 	resp, err := cc.RoundTrip(outReq)
 	if shouldEvictH3(outReq.Context(), err) {
 		r.h3.detach(cc)
-		if cc.Context().Err() != nil {
-			if cc2, err2 := r.h3.getConn(outReq.Context()); err2 == nil {
-				return cc2.RoundTrip(outReq)
-			}
-		}
 	}
 	return resp, err
 }
