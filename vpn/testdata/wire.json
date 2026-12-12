@@ -1,0 +1,358 @@
+{
+  "version": 1,
+  "controls": [
+    {
+      "name": "open-ip",
+      "kind": "open",
+      "object": {
+        "version": 1,
+        "token": "fixture-token",
+        "mode": "ip",
+        "mtu": 1280,
+        "capabilities": [
+          "ip",
+          "udp",
+          "tcp"
+        ]
+      },
+      "frame_hex": "0000005e7b2276657273696f6e223a312c22746f6b656e223a22666978747572652d746f6b656e222c226d6f6465223a226970222c226d7475223a313238302c226361706162696c6974696573223a5b226970222c22756470222c22746370225d7d"
+    },
+    {
+      "name": "open-udp",
+      "kind": "open",
+      "object": {
+        "version": 1,
+        "token": "fixture-token",
+        "mode": "udp",
+        "target": "example.com:53"
+      },
+      "frame_hex": "0000004c7b2276657273696f6e223a312c22746f6b656e223a22666978747572652d746f6b656e222c226d6f6465223a22756470222c22746172676574223a226578616d706c652e636f6d3a3533227d"
+    },
+    {
+      "name": "open-tcp-ipv6",
+      "kind": "open",
+      "object": {
+        "version": 1,
+        "token": "fixture-token",
+        "mode": "tcp",
+        "target": "[2001:db8::1]:443"
+      },
+      "frame_hex": "0000004f7b2276657273696f6e223a312c22746f6b656e223a22666978747572652d746f6b656e222c226d6f6465223a22746370222c22746172676574223a225b323030313a6462383a3a315d3a343433227d"
+    },
+    {
+      "name": "reply-ip",
+      "kind": "reply",
+      "object": {
+        "version": 1,
+        "status": "ok",
+        "session_id": "fixture-session",
+        "mtu": 1280,
+        "addresses": [
+          "10.77.0.2/32",
+          "fd00::2/128"
+        ],
+        "routes": [
+          "0.0.0.0/0",
+          "::/0"
+        ],
+        "dns": [
+          "10.77.0.1"
+        ],
+        "capabilities": [
+          "ip",
+          "udp",
+          "tcp"
+        ]
+      },
+      "frame_hex": "000000c47b2276657273696f6e223a312c22737461747573223a226f6b222c2273657373696f6e5f6964223a22666978747572652d73657373696f6e222c226d7475223a313238302c22616464726573736573223a5b2231302e37372e302e322f3332222c22666430303a3a322f313238225d2c22726f75746573223a5b22302e302e302e302f30222c223a3a2f30225d2c22646e73223a5b2231302e37372e302e31225d2c226361706162696c6974696573223a5b226970222c22756470222c22746370225d7d"
+    },
+    {
+      "name": "reply-udp",
+      "kind": "reply",
+      "object": {
+        "version": 1,
+        "status": "ok",
+        "session_id": "fixture-session",
+        "context_id": 1
+      },
+      "frame_hex": "000000497b2276657273696f6e223a312c22737461747573223a226f6b222c2273657373696f6e5f6964223a22666978747572652d73657373696f6e222c22636f6e746578745f6964223a317d"
+    },
+    {
+      "name": "reply-error",
+      "kind": "reply",
+      "object": {
+        "version": 1,
+        "status": "error",
+        "code": "permission_denied",
+        "message": "destination denied"
+      },
+      "frame_hex": "000000587b2276657273696f6e223a312c22737461747573223a226572726f72222c22636f6465223a227065726d697373696f6e5f64656e696564222c226d657373616765223a2264657374696e6174696f6e2064656e696564227d"
+    }
+  ],
+  "varints": [
+    {
+      "value": "0",
+      "hex": "00"
+    },
+    {
+      "value": "1",
+      "hex": "01"
+    },
+    {
+      "value": "63",
+      "hex": "3f"
+    },
+    {
+      "value": "64",
+      "hex": "4040"
+    },
+    {
+      "value": "16383",
+      "hex": "7fff"
+    },
+    {
+      "value": "16384",
+      "hex": "80004000"
+    },
+    {
+      "value": "1073741823",
+      "hex": "bfffffff"
+    },
+    {
+      "value": "1073741824",
+      "hex": "c000000040000000"
+    },
+    {
+      "value": "4611686018427387903",
+      "hex": "ffffffffffffffff"
+    }
+  ],
+  "datagrams": [
+    {
+      "name": "ip-v4",
+      "context_id": 0,
+      "payload_hex": "45000021000140004011063f0a4d0002c633640ac3500035000dc3ef68656c6c6f",
+      "hex": "0045000021000140004011063f0a4d0002c633640ac3500035000dc3ef68656c6c6f"
+    },
+    {
+      "name": "ip-v6",
+      "context_id": 0,
+      "payload_hex": "60000000000d1140fd00000000000000000000000000000220010db8000000000000000000000053c3500035000dcd6d68656c6c6f",
+      "hex": "0060000000000d1140fd00000000000000000000000000000220010db8000000000000000000000053c3500035000dcd6d68656c6c6f"
+    },
+    {
+      "name": "udp-empty",
+      "context_id": 1,
+      "payload_hex": "",
+      "hex": "01"
+    },
+    {
+      "name": "udp-payload",
+      "context_id": 64,
+      "payload_hex": "68656c6c6f",
+      "hex": "404068656c6c6f"
+    }
+  ],
+  "capsules": [
+    {
+      "name": "datagram-ipv4",
+      "type": 0,
+      "payload_hex": "0045000021000140004011063f0a4d0002c633640ac3500035000dc3ef68656c6c6f",
+      "hex": "00220045000021000140004011063f0a4d0002c633640ac3500035000dc3ef68656c6c6f"
+    },
+    {
+      "name": "address-assign",
+      "type": 1,
+      "payload_hex": "00040a4d0002200006fd00000000000000000000000000000280",
+      "hex": "011a00040a4d0002200006fd00000000000000000000000000000280"
+    },
+    {
+      "name": "route-advertisement",
+      "type": 3,
+      "payload_hex": "0400000000ffffffff000600000000000000000000000000000000ffffffffffffffffffffffffffffffff00",
+      "hex": "032c0400000000ffffffff000600000000000000000000000000000000ffffffffffffffffffffffffffffffff00"
+    },
+    {
+      "name": "unknown-capsule",
+      "type": 42,
+      "payload_hex": "667574757265",
+      "hex": "2a06667574757265"
+    }
+  ],
+  "addresses": [
+    {
+      "name": "dual-stack-assignment",
+      "items": [
+        {
+          "request_id": 0,
+          "prefix": "10.77.0.2/32"
+        },
+        {
+          "request_id": 0,
+          "prefix": "fd00::2/128"
+        }
+      ],
+      "payload_hex": "00040a4d0002200006fd00000000000000000000000000000280"
+    }
+  ],
+  "routes": [
+    {
+      "name": "default-dual-stack",
+      "items": [
+        {
+          "start_ip": "0.0.0.0",
+          "end_ip": "255.255.255.255",
+          "ip_protocol": 0
+        },
+        {
+          "start_ip": "::",
+          "end_ip": "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+          "ip_protocol": 0
+        }
+      ],
+      "payload_hex": "0400000000ffffffff000600000000000000000000000000000000ffffffffffffffffffffffffffffffff00"
+    }
+  ],
+  "ip_packets": [
+    {
+      "name": "ipv4-udp",
+      "hex": "45000021000140004011063f0a4d0002c633640ac3500035000dc3ef68656c6c6f",
+      "version": 4,
+      "src_ip": "10.77.0.2",
+      "dst_ip": "198.51.100.10",
+      "network": "udp",
+      "src_port": 50000,
+      "dst_port": 53
+    },
+    {
+      "name": "ipv6-udp",
+      "hex": "60000000000d1140fd00000000000000000000000000000220010db8000000000000000000000053c3500035000dcd6d68656c6c6f",
+      "version": 6,
+      "src_ip": "fd00::2",
+      "dst_ip": "2001:db8::53",
+      "network": "udp",
+      "src_port": 50000,
+      "dst_port": 53
+    }
+  ],
+  "invalid": [
+    {
+      "name": "truncated-varint",
+      "kind": "varint",
+      "hex": "40"
+    },
+    {
+      "name": "empty-datagram",
+      "kind": "datagram",
+      "hex": ""
+    },
+    {
+      "name": "oversize-control",
+      "kind": "control",
+      "hex": "00010001"
+    },
+    {
+      "name": "truncated-control",
+      "kind": "control",
+      "hex": "000000057b7d"
+    },
+    {
+      "name": "truncated-capsule",
+      "kind": "capsule",
+      "hex": "00046162"
+    }
+  ],
+  "icmp_errors": [
+    {
+      "name": "v4-udp-ptb-short",
+      "hex": "450000380003400040016d6ac00002fe0a58000203047084000005004500002100034000401106320a580002c633640ac35001bb000dc25e",
+      "mapped_hex": "450000380003400040016d75c00002fe0a4d0002030470790000050045000021000340004011063d0a4d0002c633640ac35001bb000dc269",
+      "rewrite_dst": "10.77.0.2",
+      "quoted_src": "10.88.0.2",
+      "quoted_dst": "198.51.100.10",
+      "network": "udp",
+      "src_port": 50000,
+      "dst_port": 443,
+      "quoted_total_length": 33,
+      "quote_length": 28
+    },
+    {
+      "name": "v4-tcp-time-exceeded-no-checksum",
+      "hex": "450000380003400040016d6ac00002fe0a5800020b002c0b000000004500003700034000400606270a580002c633640ac35001bb000003e9",
+      "mapped_hex": "450000380003400040016d75c00002fe0a4d00020b002c0b000000004500003700034000400606320a4d0002c633640ac35001bb000003e9",
+      "rewrite_dst": "10.77.0.2",
+      "quoted_src": "10.88.0.2",
+      "quoted_dst": "198.51.100.10",
+      "network": "tcp",
+      "src_port": 50000,
+      "dst_port": 443,
+      "quoted_total_length": 55,
+      "quote_length": 28
+    },
+    {
+      "name": "v4-tcp-parameter-visible-checksum",
+      "hex": "450000420003400040016d60c00002fe0a5800020c00b6ba000000004500003700034000400606270a580002c633640ac35001bb000003e9000007d25018ffff1c66",
+      "mapped_hex": "450000420003400040016d6bc00002fe0a4d00020c00b6af000000004500003700034000400606320a4d0002c633640ac35001bb000003e9000007d25018ffff1c71",
+      "rewrite_dst": "10.77.0.2",
+      "quoted_src": "10.88.0.2",
+      "quoted_dst": "198.51.100.10",
+      "network": "tcp",
+      "src_port": 50000,
+      "dst_port": 443,
+      "quoted_total_length": 55,
+      "quote_length": 38
+    },
+    {
+      "name": "v6-udp-ptb-short",
+      "hex": "6000000000383a4020010db8ffff00000000000000000001fd0100000000000000000000000000070200a06d0000050060000000000d1140fd01000000000000000000000000000720010db8000000000000000000000053c35001bb000dcbe1",
+      "mapped_hex": "6000000000383a4020010db8ffff00000000000000000001fd0000000000000000000000000000020200a0730000050060000000000d1140fd00000000000000000000000000000220010db8000000000000000000000053c35001bb000dcbe7",
+      "rewrite_dst": "fd00::2",
+      "quoted_src": "fd01::7",
+      "quoted_dst": "2001:db8::53",
+      "network": "udp",
+      "src_port": 50000,
+      "dst_port": 443,
+      "quoted_total_length": 53,
+      "quote_length": 48
+    },
+    {
+      "name": "v6-tcp-unreachable-ports-only",
+      "hex": "6000000000343a4020010db8ffff00000000000000000001fd01000000000000000000000000000701007d4a000000006000000000230640fd01000000000000000000000000000720010db8000000000000000000000053c35001bb",
+      "mapped_hex": "6000000000343a4020010db8ffff00000000000000000001fd00000000000000000000000000000201007d56000000006000000000230640fd00000000000000000000000000000220010db8000000000000000000000053c35001bb",
+      "rewrite_dst": "fd00::2",
+      "quoted_src": "fd01::7",
+      "quoted_dst": "2001:db8::53",
+      "network": "tcp",
+      "src_port": 50000,
+      "dst_port": 443,
+      "quoted_total_length": 75,
+      "quote_length": 44
+    },
+    {
+      "name": "v6-tcp-time-exceeded-visible-checksum",
+      "hex": "6000000000423a4020010db8ffff00000000000000000001fd0100000000000000000000000000070300f97f000000006000000000230640fd01000000000000000000000000000720010db8000000000000000000000053c35001bb000003e9000007d25018ffff25e9",
+      "mapped_hex": "6000000000423a4020010db8ffff00000000000000000001fd0000000000000000000000000000020300f985000000006000000000230640fd00000000000000000000000000000220010db8000000000000000000000053c35001bb000003e9000007d25018ffff25ef",
+      "rewrite_dst": "fd00::2",
+      "quoted_src": "fd01::7",
+      "quoted_dst": "2001:db8::53",
+      "network": "tcp",
+      "src_port": 50000,
+      "dst_port": 443,
+      "quoted_total_length": 75,
+      "quote_length": 58
+    },
+    {
+      "name": "v6-udp-parameter-full",
+      "hex": "60000000003d3a4020010db8ffff00000000000000000001fd01000000000000000000000000000704005f960000000060000000000d1140fd01000000000000000000000000000720010db8000000000000000000000053c35001bb000dcbe168656c6c6f",
+      "mapped_hex": "60000000003d3a4020010db8ffff00000000000000000001fd00000000000000000000000000000204005f9c0000000060000000000d1140fd00000000000000000000000000000220010db8000000000000000000000053c35001bb000dcbe768656c6c6f",
+      "rewrite_dst": "fd00::2",
+      "quoted_src": "fd01::7",
+      "quoted_dst": "2001:db8::53",
+      "network": "udp",
+      "src_port": 50000,
+      "dst_port": 443,
+      "quoted_total_length": 53,
+      "quote_length": 53
+    }
+  ]
+}

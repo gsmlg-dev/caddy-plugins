@@ -1,0 +1,581 @@
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gsmlg-dev/caddy-plugins/vpn/device"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/rules"
+)
+
+type Group struct {
+	Type            string   `json:"type"`
+	Members         []string `json:"members"`
+	Selected        string   `json:"selected,omitempty"`
+	URL             string   `json:"url,omitempty"`
+	IntervalSeconds int      `json:"interval_seconds,omitempty"`
+}
+
+type Config struct {
+	Outbounds       map[string]Remote       `json:"outbounds"`
+	Groups          map[string]Group        `json:"groups,omitempty"`
+	Rules           []rules.Rule            `json:"rules,omitempty"`
+	RuleSets        map[string][]rules.Rule `json:"rule_sets,omitempty"`
+	DefaultOutbound string                  `json:"default_outbound"`
+	TUN             *device.Config          `json:"tun,omitempty"`
+	DirectDevice    *device.Config          `json:"direct_device,omitempty"`
+	EgressInterface string                  `json:"egress_interface,omitempty"`
+	SOCKSListen     string                  `json:"socks_listen,omitempty"`
+	HTTPListen      string                  `json:"http_listen,omitempty"`
+	DNSListen       string                  `json:"dns_listen,omitempty"`
+	DNSUpstream     string                  `json:"dns_upstream,omitempty"`
+	DNSOutbound     string                  `json:"dns_outbound,omitempty"`
+}
+
+// BackendFactory lets an embedding application supply an OS VPN API or an
+// in-memory interface without coupling the packet pipeline to Caddy.
+type BackendFactory func(context.Context, device.Config) (device.PacketConn, error)
+
+type health struct {
+	checked   bool
+	healthy   bool
+	latency   time.Duration
+	checkedAt time.Time
+}
+type domainEntry struct{ names map[string]time.Time }
+type Client struct {
+	cfg            Config
+	engine         *rules.Engine
+	BackendFactory BackendFactory
+	lifecycle      sync.Mutex
+	mu             sync.Mutex
+	ctx            context.Context
+	cancel         context.CancelFunc
+	started        bool
+	closed         bool
+	resources      []io.Closer
+	undoRoutes     func()
+	health         map[string]health
+	domains        map[netip.Addr]domainEntry
+	dnsTracker     dnsTracker
+	err            error
+	device         device.PacketConn
+	direct         device.PacketConn
+	tunMu          sync.Mutex
+	sessions       map[string]PacketSession
+	flows          map[flowKey]*flowBinding
+	reverse        map[reverseKey]*flowBinding
+	packetsIn      atomic.Uint64
+	packetsOut     atomic.Uint64
+	dropped        atomic.Uint64
+}
+
+// New validates and compiles the configuration without opening network sockets.
+func New(cfg Config) (*Client, error) {
+	// Copy caller-owned maps and slices before producing a reusable runtime.
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err = json.Unmarshal(data, &cfg); err != nil {
+		return nil, err
+	}
+	if cfg.DefaultOutbound == "" {
+		return nil, errors.New("default_outbound is required")
+	}
+	for name, r := range cfg.Outbounds {
+		if name == "" || special(name) {
+			return nil, fmt.Errorf("reserved outbound name %q", name)
+		}
+		if _, _, err := r.prepare(); err != nil {
+			return nil, fmt.Errorf("outbound %s: %w", name, err)
+		}
+	}
+	exists := func(name string) bool {
+		_, r := cfg.Outbounds[name]
+		_, g := cfg.Groups[name]
+		return special(name) || r || g
+	}
+	for name, g := range cfg.Groups {
+		if name == "" || special(name) {
+			return nil, errors.New("invalid group name")
+		}
+		if _, ok := cfg.Outbounds[name]; ok {
+			return nil, errors.New("group/outbound name collision")
+		}
+		if len(g.Members) == 0 {
+			return nil, fmt.Errorf("group %s is empty", name)
+		}
+		members := map[string]bool{}
+		for _, m := range g.Members {
+			if _, ok := cfg.Outbounds[m]; !ok && !strings.EqualFold(m, "direct") {
+				return nil, fmt.Errorf("group %s: members must be endpoints or direct", name)
+			}
+			if members[m] {
+				return nil, errors.New("duplicate group member")
+			}
+			members[m] = true
+		}
+		switch g.Type {
+		case "select":
+			if g.Selected == "" {
+				g.Selected = g.Members[0]
+			}
+			if !members[g.Selected] {
+				return nil, errors.New("selected must be a group member")
+			}
+		case "fallback":
+		case "url-test":
+			u, e := url.Parse(g.URL)
+			if e != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+				return nil, errors.New("url-test requires an explicit http(s) URL without credentials")
+			}
+		default:
+			return nil, fmt.Errorf("unknown group type %q", g.Type)
+		}
+		if g.IntervalSeconds == 0 {
+			g.IntervalSeconds = 30
+		}
+		if g.IntervalSeconds < 5 || g.IntervalSeconds > 3600 {
+			return nil, errors.New("group interval_seconds must be 5..3600")
+		}
+		cfg.Groups[name] = g
+	}
+	if !exists(cfg.DefaultOutbound) {
+		return nil, errors.New("unknown default_outbound")
+	}
+	for _, r := range cfg.Rules {
+		if !exists(r.Outbound) {
+			return nil, fmt.Errorf("unknown rule outbound %q", r.Outbound)
+		}
+	}
+	engine, err := rules.Compile(cfg.Rules, cfg.RuleSets, cfg.DefaultOutbound)
+	if err != nil {
+		return nil, err
+	}
+	for _, addr := range []string{cfg.SOCKSListen, cfg.HTTPListen, cfg.DNSListen} {
+		if addr != "" {
+			if err = validateLoopback(addr); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if cfg.DNSListen != "" {
+		if _, _, err = protocol.ParseTarget(cfg.DNSUpstream); err != nil {
+			return nil, fmt.Errorf("dns_upstream: %w", err)
+		}
+		if cfg.DNSOutbound == "" {
+			cfg.DNSOutbound = cfg.DefaultOutbound
+		}
+		if !exists(cfg.DNSOutbound) {
+			return nil, errors.New("unknown dns_outbound")
+		}
+	}
+	if cfg.TUN != nil {
+		if err = cfg.TUN.Validate(); err != nil {
+			return nil, err
+		}
+		if special(cfg.DefaultOutbound) {
+			return nil, errors.New("TUN default_outbound must select a VPN endpoint to obtain an address")
+		}
+		if cfg.DirectDevice == nil {
+			for _, r := range cfg.Rules {
+				if strings.EqualFold(r.Outbound, "direct") {
+					return nil, errors.New("TUN DIRECT rules require direct_device and OS policy routing")
+				}
+			}
+			for _, g := range cfg.Groups {
+				for _, m := range g.Members {
+					if strings.EqualFold(m, "direct") {
+						return nil, errors.New("TUN DIRECT group members require direct_device")
+					}
+				}
+			}
+		}
+	}
+	if cfg.DirectDevice != nil {
+		if err = cfg.DirectDevice.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	return &Client{cfg: cfg, engine: engine, BackendFactory: device.Open, health: map[string]health{}, domains: map[netip.Addr]domainEntry{}, sessions: map[string]PacketSession{}, flows: map[flowKey]*flowBinding{}, reverse: map[reverseKey]*flowBinding{}}, nil
+}
+func special(s string) bool { return strings.EqualFold(s, "direct") || strings.EqualFold(s, "reject") }
+func validateLoopback(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !ip.IsLoopback() {
+		return errors.New("unauthenticated local listeners must bind a numeric loopback address")
+	}
+	return nil
+}
+
+func (c *Client) Start(parent context.Context) error {
+	c.lifecycle.Lock()
+	c.mu.Lock()
+	if c.started || c.closed {
+		c.mu.Unlock()
+		c.lifecycle.Unlock()
+		return errors.New("client already started or closed")
+	}
+	c.started = true
+	c.ctx, c.cancel = context.WithCancel(parent)
+	c.mu.Unlock()
+	ok := false
+	defer func() {
+		c.lifecycle.Unlock()
+		if !ok {
+			_ = c.Close()
+		}
+	}()
+	if c.cfg.TUN != nil {
+		// Pin VPN endpoint addresses before changing local routes or DNS.
+		var endpoints []netip.Addr
+		for name, r := range c.cfg.Outbounds {
+			host, port, _ := net.SplitHostPort(r.Address)
+			ips, err := net.DefaultResolver.LookupNetIP(c.ctx, "ip", host)
+			if err != nil || len(ips) == 0 {
+				return fmt.Errorf("resolve VPN endpoint %s: %w", name, err)
+			}
+			ip := ips[0].Unmap()
+			endpoints = append(endpoints, ip)
+			r.Address = net.JoinHostPort(ip.String(), port)
+			c.cfg.Outbounds[name] = r
+		}
+		if c.cfg.TUN.Configure {
+			undo, iface, err := prepareRoutes(c.ctx, endpoints, c.cfg.EgressInterface)
+			if err != nil {
+				return err
+			}
+			c.undoRoutes = undo
+			c.cfg.EgressInterface = iface
+		}
+		if err := c.startTUN(); err != nil {
+			return err
+		}
+	}
+	for _, local := range []struct {
+		addr  string
+		serve func(context.Context, net.Listener) error
+	}{{c.cfg.SOCKSListen, c.serveSOCKS}, {c.cfg.HTTPListen, c.serveHTTP}} {
+		if local.addr == "" {
+			continue
+		}
+		listener, err := net.Listen("tcp", local.addr)
+		if err != nil {
+			return err
+		}
+		c.resources = append(c.resources, listener)
+		go func(l net.Listener, serve func(context.Context, net.Listener) error) {
+			if err := serve(c.ctx, l); err != nil && c.ctx.Err() == nil {
+				c.fail(err)
+			}
+		}(listener, local.serve)
+	}
+	if c.cfg.DNSListen != "" {
+		if err := c.startDNS(); err != nil {
+			return err
+		}
+	}
+	for name, g := range c.cfg.Groups {
+		if g.Type == "url-test" {
+			go c.probeGroup(c.ctx, name, g)
+		}
+	}
+	go func() { <-c.ctx.Done(); _ = c.Close() }()
+	ok = true
+	return nil
+}
+
+func (c *Client) fail(err error) {
+	c.mu.Lock()
+	if c.err == nil {
+		c.err = err
+	}
+	cancel := c.cancel
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+func (c *Client) Wait(ctx context.Context) error {
+	c.mu.Lock()
+	life := c.ctx
+	c.mu.Unlock()
+	if life == nil {
+		return errors.New("client not started")
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-life.Done():
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.err
+	}
+}
+func (c *Client) Close() error {
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	if c.cancel != nil {
+		c.cancel()
+	}
+	resources := c.resources
+	c.mu.Unlock()
+	for _, r := range resources {
+		_ = r.Close()
+	}
+	if c.device != nil {
+		_ = c.device.Close()
+	}
+	if c.direct != nil {
+		_ = c.direct.Close()
+	}
+	c.tunMu.Lock()
+	for _, s := range c.sessions {
+		_ = s.Close()
+	}
+	c.tunMu.Unlock()
+	if c.undoRoutes != nil {
+		c.undoRoutes()
+	}
+	return nil
+}
+
+func (c *Client) choose(name string) (string, error) {
+	if strings.EqualFold(name, "direct") {
+		return "direct", nil
+	}
+	if strings.EqualFold(name, "reject") {
+		return "reject", nil
+	}
+	g, ok := c.cfg.Groups[name]
+	if !ok {
+		if _, ok = c.cfg.Outbounds[name]; !ok {
+			return "", errors.New("unknown outbound")
+		}
+		return name, nil
+	}
+	if g.Type == "select" {
+		if special(g.Selected) {
+			return strings.ToLower(g.Selected), nil
+		}
+		return g.Selected, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	selected := ""
+	var fastest time.Duration
+	healthySelected := false
+	for _, m := range g.Members {
+		h := c.health[m]
+		if h.checked && !h.healthy && time.Since(h.checkedAt) < 30*time.Second {
+			continue
+		}
+		if selected == "" {
+			selected = m
+			fastest = h.latency
+			healthySelected = h.checked && h.healthy
+		}
+		if g.Type == "url-test" && h.checked && h.healthy && (!healthySelected || fastest == 0 || (h.latency > 0 && h.latency < fastest)) {
+			selected = m
+			fastest = h.latency
+			healthySelected = true
+		}
+		if g.Type == "fallback" {
+			if special(m) {
+				return strings.ToLower(m), nil
+			}
+			return m, nil
+		}
+	}
+	if selected == "" {
+		return "", errors.New("no healthy group member")
+	}
+	if special(selected) {
+		return strings.ToLower(selected), nil
+	}
+	return selected, nil
+}
+func (c *Client) metadata(network, target, inbound string) (rules.Metadata, error) {
+	host, port, err := protocol.ParseTarget(target)
+	if err != nil {
+		return rules.Metadata{}, err
+	}
+	m := rules.Metadata{Network: network, DstPort: port, Inbound: inbound}
+	if ip, e := netip.ParseAddr(host); e == nil {
+		m.DstIP = ip.Unmap()
+		m.Domain = c.domainFor(m.DstIP)
+	} else {
+		m.Domain = host
+	}
+	return m, nil
+}
+func (c *Client) DialContext(ctx context.Context, network, target, inbound string) (net.Conn, error) {
+	if network != "tcp" && network != "tcp4" && network != "tcp6" {
+		return nil, errors.New("DialContext supports TCP only")
+	}
+	m, err := c.metadata("tcp", target, inbound)
+	if err != nil {
+		return nil, err
+	}
+	name, err := c.choose(c.engine.Match(m).Outbound)
+	if err != nil {
+		return nil, err
+	}
+	return c.dialTCPOutbound(ctx, name, target)
+}
+func (c *Client) dialTCPOutbound(ctx context.Context, name, target string) (net.Conn, error) {
+	if name == "reject" {
+		return nil, errors.New("connection rejected by rule")
+	}
+	if name == "direct" {
+		return c.directDialer().DialContext(ctx, "tcp", target)
+	}
+	conn, err := DialTCP(ctx, c.cfg.Outbounds[name], target)
+	c.recordHealth(name, err, 0)
+	return conn, err
+}
+func (c *Client) DialUDP(ctx context.Context, target, inbound string) (PacketSession, error) {
+	m, err := c.metadata("udp", target, inbound)
+	if err != nil {
+		return nil, err
+	}
+	name, err := c.choose(c.engine.Match(m).Outbound)
+	if err != nil {
+		return nil, err
+	}
+	return c.dialUDPOutbound(ctx, name, target)
+}
+func (c *Client) dialUDPOutbound(ctx context.Context, name, target string) (PacketSession, error) {
+	if name == "reject" {
+		return nil, errors.New("datagram rejected by rule")
+	}
+	if name == "direct" {
+		conn, err := c.directDialer().DialContext(ctx, "udp", target)
+		if err != nil {
+			return nil, err
+		}
+		return &directUDP{Conn: conn}, nil
+	}
+	s, err := DialPacket(ctx, c.cfg.Outbounds[name], "udp", target, 1280)
+	c.recordHealth(name, err, 0)
+	return s, err
+}
+func (c *Client) recordHealth(name string, err error, latency time.Duration) {
+	// A denied target does not imply an unhealthy endpoint or authorize replay.
+	var remote *protocol.RemoteError
+	if errors.As(err, &remote) {
+		return
+	}
+	c.mu.Lock()
+	previous := c.health[name]
+	if latency == 0 {
+		latency = previous.latency
+	}
+	c.health[name] = health{checked: true, healthy: err == nil, latency: latency, checkedAt: time.Now()}
+	c.mu.Unlock()
+}
+func (c *Client) probeGroup(ctx context.Context, _ string, g Group) {
+	ticker := time.NewTicker(time.Duration(g.IntervalSeconds) * time.Second)
+	defer ticker.Stop()
+	for {
+		for _, name := range g.Members {
+			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			start := time.Now()
+			transport := &http.Transport{Proxy: nil, DialContext: func(x context.Context, _, target string) (net.Conn, error) { return c.dialTCPOutbound(x, name, target) }, DisableKeepAlives: true}
+			hc := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+			req, _ := http.NewRequestWithContext(probeCtx, http.MethodGet, g.URL, nil)
+			resp, err := hc.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode >= 500 {
+					err = fmt.Errorf("probe status %d", resp.StatusCode)
+				}
+			}
+			c.recordHealth(name, err, time.Since(start))
+			transport.CloseIdleConnections()
+			cancel()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+func (c *Client) directDialer() *net.Dialer {
+	d := &net.Dialer{Timeout: 10 * time.Second, Control: socketControl(c.cfg.EgressInterface)}
+	d.Resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+		if host, _, err := net.SplitHostPort(c.cfg.DNSUpstream); err == nil {
+			if _, err = netip.ParseAddr(host); err == nil {
+				address = c.cfg.DNSUpstream
+			}
+		}
+		iface := c.cfg.EgressInterface
+		if host, _, err := net.SplitHostPort(address); err == nil {
+			if ip, err := netip.ParseAddr(host); err == nil && ip.IsLoopback() {
+				iface = ""
+			}
+		}
+		return (&net.Dialer{Control: socketControl(iface)}).DialContext(ctx, network, address)
+	}}
+	return d
+}
+
+type directUDP struct{ net.Conn }
+
+func (d *directUDP) ReadPacket(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	deadline, _ := ctx.Deadline()
+	_ = d.SetReadDeadline(deadline)
+	finished := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { _ = d.SetReadDeadline(time.Now()); close(finished) })
+	defer func() {
+		if !stop() {
+			<-finished
+		}
+	}()
+	p := make([]byte, 65535)
+	n, err := d.Read(p)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return p[:n], err
+}
+func (d *directUDP) WritePacket(ctx context.Context, p []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline, _ := ctx.Deadline()
+	_ = d.SetWriteDeadline(deadline)
+	_, err := d.Write(p)
+	return err
+}
+func (d *directUDP) Info() protocol.Reply {
+	return protocol.Reply{Version: protocol.Version, Status: "ok", MTU: 65535}
+}
+func (d *directUDP) Protocol() string { return "direct-udp" }
