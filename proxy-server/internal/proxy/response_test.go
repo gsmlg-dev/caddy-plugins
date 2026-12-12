@@ -194,6 +194,39 @@ func TestRelayAbortsTruncatedResponse(t *testing.T) {
 	}
 }
 
+func TestRelayDeclaresOnlyHTTPDestinations(t *testing.T) {
+	for _, protocol := range []string{"h2", "h3", "auto"} {
+		t.Run(protocol, func(t *testing.T) {
+			var seen atomic.Int32
+			relay := responseTestRelay(t, protocol, func(w http.ResponseWriter, r *http.Request) {
+				seen.Add(1)
+				if values := r.Header.Values("Proxy-Target-Scheme"); len(values) != 1 || values[0] != "http" {
+					t.Errorf("unexpected target scheme %q", values)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			for _, tc := range []struct {
+				scheme string
+				want   int
+			}{{"http", 204}, {"https", 400}, {"ftp", 400}} {
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, tc.scheme+"://origin.example/item", nil)
+				req.Header.Add("Proxy-Target-Scheme", "http")
+				req.Header.Add("Proxy-Target-Scheme", "https")
+				rec := httptest.NewRecorder()
+				relay.ServeHTTP(rec, req)
+				if rec.Code != tc.want {
+					t.Errorf("target %s returned %d, want %d", tc.scheme, rec.Code, tc.want)
+				}
+			}
+			if got := seen.Load(); got != 1 {
+				t.Errorf("upstream saw %d requests, want 1", got)
+			}
+		})
+	}
+}
+
 func TestRelayTunnelOriginHalfClose(t *testing.T) {
 	for _, protocol := range []string{"h2", "h3"} {
 		t.Run(protocol, func(t *testing.T) {

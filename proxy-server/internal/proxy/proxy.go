@@ -210,15 +210,16 @@ func (r *Relay) handleHTTP(w http.ResponseWriter, req *http.Request) {
 	start := time.Now()
 	target := req.URL.Redacted()
 
-	if !req.URL.IsAbs() {
-		http.Error(w, "proxy requires an absolute URL or CONNECT request", http.StatusBadRequest)
+	if req.URL.Scheme != "http" || req.URL.Host == "" {
+		const message = "proxy requires an absolute HTTP URL or CONNECT for HTTPS"
+		http.Error(w, message, http.StatusBadRequest)
 		r.logger.Warn("proxy request",
 			zap.String("method", req.Method),
 			zap.String("target", target),
 			zap.Int("status", http.StatusBadRequest),
 			zap.Duration("dur", time.Since(start)),
 			zap.String("client", req.RemoteAddr),
-			zap.String("error", "proxy requires an absolute URL or CONNECT request"),
+			zap.String("error", message),
 		)
 		return
 	}
@@ -510,7 +511,7 @@ func (r *Relay) roundTripUpstream(outReq *http.Request) (*http.Response, Protoco
 		if err != nil {
 			return nil, ProtocolPreferHTTP3, err
 		}
-		r.attachUpstreamAuth(outReq)
+		r.setProxyHeaders(outReq)
 		if h3 != nil {
 			resp, err := h3.RoundTrip(outReq)
 			if shouldEvictH3(outReq.Context(), err) {
@@ -542,7 +543,7 @@ func (r *Relay) roundTripUpstream(outReq *http.Request) (*http.Response, Protoco
 			resp, err := r.upstreamTransport.RoundTrip(outReq)
 			return resp, ProtocolHTTP1, err
 		}
-		r.attachUpstreamAuth(outReq)
+		r.setProxyHeaders(outReq)
 		resp, err := cc.RoundTrip(outReq)
 		if err != nil && shouldEvictSharedConn(outReq.Context(), err) {
 			r.h2.detach(cc)
@@ -554,7 +555,12 @@ func (r *Relay) roundTripUpstream(outReq *http.Request) (*http.Response, Protoco
 	}
 }
 
-func (r *Relay) attachUpstreamAuth(req *http.Request) {
+func (r *Relay) setProxyHeaders(req *http.Request) {
+	// Native H2/H3 requests lose :scheme at the receiving HTTP handler.
+	// Only assert the scheme we validated, never a caller-supplied value.
+	if req.Method != http.MethodConnect {
+		req.Header.Set(proxywire.TargetScheme, req.URL.Scheme)
+	}
 	if r.cfg.ProxyAuth != "" {
 		req.Header.Set("Proxy-Authorization", r.cfg.ProxyAuth)
 	}
@@ -565,7 +571,7 @@ func (r *Relay) roundTripH2(outReq *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.attachUpstreamAuth(outReq)
+	r.setProxyHeaders(outReq)
 	resp, err := cc.RoundTrip(outReq)
 	if err != nil && shouldEvictSharedConn(outReq.Context(), err) {
 		r.h2.detach(cc)
@@ -588,7 +594,7 @@ func (r *Relay) roundTripH3(outReq *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.attachUpstreamAuth(outReq)
+	r.setProxyHeaders(outReq)
 	resp, err := cc.RoundTrip(outReq)
 	if shouldEvictH3(outReq.Context(), err) {
 		r.h3.detach(cc)
@@ -844,7 +850,7 @@ func (r *Relay) sendHTTP1Connect(upstreamConn net.Conn, target string) (io.ReadW
 		Host:   target,
 		Header: make(http.Header),
 	}
-	r.attachUpstreamAuth(connectReq)
+	r.setProxyHeaders(connectReq)
 
 	if err := connectReq.Write(upstreamConn); err != nil {
 		_ = upstreamConn.Close()
@@ -907,7 +913,7 @@ func (r *Relay) openH2TunnelOnConn(req *http.Request, cc interface {
 		Body:   pr,
 	}
 	connectReq.Header.Set(proxywire.TunnelFraming, proxywire.Chunked)
-	r.attachUpstreamAuth(connectReq)
+	r.setProxyHeaders(connectReq)
 
 	timer := time.AfterFunc(defaultDialTimeout, cancel)
 	stopWatcher := context.AfterFunc(req.Context(), cancel)
@@ -974,7 +980,7 @@ func (r *Relay) openH3TunnelOnConn(ctx context.Context, cc *http3.ClientConn, ta
 		Host:   target,
 		Header: make(http.Header),
 	}
-	r.attachUpstreamAuth(connectReq)
+	r.setProxyHeaders(connectReq)
 	if err := str.SendRequestHeader(connectReq); err != nil {
 		abort()
 		return nil, fmt.Errorf("HTTP/3 write CONNECT: %w", err)
@@ -1037,6 +1043,7 @@ func relayBidirectional(clientPeer io.ReadWriteCloser, clientReader io.Reader, r
 }
 
 var hopByHopHeaders = []string{
+	proxywire.TargetScheme,
 	proxywire.TunnelFraming,
 	"Connection",
 	"Keep-Alive",

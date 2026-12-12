@@ -94,6 +94,13 @@ upstream protocol as `proto=h3` or `proto=h2` for both GET and CONNECT.
 Inside an HTTPS CONNECT tunnel the application negotiates TLS with the
 destination independently.
 
+Upgrade `proxy_client` before the remote proxy. The relay accepts absolute
+`http://` URLs and requires CONNECT for HTTPS. It sets `Proxy-Target-Scheme: http`
+when sending native HTTP requests over H2 or H3. Older relays omit this header
+and receive 400 from an updated server for those requests. The relay also
+negotiates [H2 tunnel half-close support](../forwardproxy/#tunnel-shutdown)
+and uses raw CONNECT when the upstream does not acknowledge the offer.
+
 Once a native H2 or H3 request has been submitted, the relay does not resend
 it on a new connection after an uncertain failure. A 502 in this case does
 not establish whether the origin processed the request. The next request

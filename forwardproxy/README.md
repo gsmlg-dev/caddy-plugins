@@ -62,8 +62,13 @@ curl --proxy-http2 --proxy https://proxy.example.com:443 \
   shared and transition addresses. It connects to an approved numeric DNS
   result. Blocked destinations return 403. DNS and connection failures return
   502. Environment proxy settings are ignored.
-- CONNECT carries the application's TLS conversation with the destination.
-  HTTP/2 and HTTP/3 each use one bidirectional stream per tunnel.
+- Use CONNECT for HTTPS. The application negotiates TLS directly with the
+  destination. HTTP/2 and HTTP/3 each use one bidirectional stream per tunnel.
+- For ordinary HTTP, send an absolute `http://` URL over H1. Native H2/H3
+  requests require exactly one `Proxy-Target-Scheme: http` header because
+  the HTTP server discards the destination `:scheme` before calling Caddy.
+  The local relay sets this automatically. Missing or conflicting destination
+  information returns 400. The proxy removes this header before forwarding.
 
 ### Tunnel shutdown
 
@@ -82,6 +87,10 @@ H1 CONNECT uses the underlying connection for half-close support, so Caddy's
 access-log recorder does not count bytes transferred after hijacking.
 
 ## Existing deployments
+
+Upgrade the relay first. Older relays and third-party clients that omit
+`Proxy-Target-Scheme` must use CONNECT or H1 absolute-form requests for
+ordinary HTTP. Standard HTTPS CONNECT requires no extra header.
 
 `proxy_server` from the [proxy-server package](../proxy-server/) shares this
 implementation and retains its original protocol defaults. The aggregate

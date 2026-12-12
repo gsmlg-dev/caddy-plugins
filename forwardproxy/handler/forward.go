@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/gsmlg-dev/caddy-plugins/internal/proxywire"
 )
 
 // HTTP/1 proxies receive an absolute URI. HTTP/2 and HTTP/3 expose the
@@ -47,18 +48,26 @@ func (s *Handler) forwardHTTP(w http.ResponseWriter, r *http.Request, next caddy
 		return err
 	}
 	if strings.EqualFold(strings.TrimSuffix(target.Hostname(), "."), s.sni) {
-		// An authenticated request for the proxy site itself belongs to the
-		// site's remaining handlers. Never hand them proxy credentials.
-		site := r.Clone(r.Context())
-		site.Header.Del("Proxy-Authorization")
-		return next.ServeHTTP(w, site)
+		// Caddy's request placeholders read the original header map, even if
+		// the next handler is given a cloned request.
+		r.Header.Del("Proxy-Authorization")
+		r.Header.Del(proxywire.TargetScheme)
+		r.Header.Del(proxywire.TunnelFraming)
+		return next.ServeHTTP(w, r)
 	}
-	switch r.URL.Scheme {
-	case "", "http":
-	case "https":
-		target.Scheme = "https"
-	default:
-		return caddyhttp.Error(http.StatusBadRequest, errors.New("unsupported proxy URL scheme"))
+	// Go and quic-go parse :path into URL and discard :scheme. TLS only
+	// describes the connection to this proxy. Never infer a plaintext
+	// destination from a missing scheme.
+	schemes := r.Header.Values(proxywire.TargetScheme)
+	if len(schemes) > 0 && (len(schemes) != 1 || schemes[0] != "http") {
+		return caddyhttp.Error(http.StatusBadRequest, errors.New("invalid proxy target scheme"))
+	}
+	scheme := r.URL.Scheme
+	if scheme == "" && r.ProtoMajor >= 2 && len(schemes) == 1 {
+		scheme = schemes[0]
+	}
+	if scheme != "http" {
+		return caddyhttp.Error(http.StatusBadRequest, errors.New("explicit HTTP target required, use CONNECT for HTTPS"))
 	}
 
 	// Reuse the standard HTTP streaming and hop-by-hop header handling.
@@ -68,6 +77,8 @@ func (s *Handler) forwardHTTP(w http.ResponseWriter, r *http.Request, next caddy
 	proxy := httputil.ReverseProxy{
 		Transport: s.transport,
 		Rewrite: func(p *httputil.ProxyRequest) {
+			p.Out.Header.Del(proxywire.TargetScheme)
+			p.Out.Header.Del(proxywire.TunnelFraming)
 			p.Out.URL.Scheme = target.Scheme
 			p.Out.URL.Host = target.Host
 			p.Out.Host = target.Host
