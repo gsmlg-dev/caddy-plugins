@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -101,6 +102,95 @@ func TestRelayDoesNotReplayUncertainPost(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func responseTestClient(t *testing.T, relay *Relay) *http.Client {
+	t.Helper()
+	local := httptest.NewServer(relay)
+	t.Cleanup(local.Close)
+	proxyURL, err := url.Parse(local.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	t.Cleanup(transport.CloseIdleConnections)
+	return &http.Client{Transport: transport}
+}
+
+func TestRelayStreamsEventsAndPreservesTrailers(t *testing.T) {
+	for _, protocol := range []string{"h2", "h3"} {
+		t.Run(protocol, func(t *testing.T) {
+			finish := make(chan struct{})
+			relay := responseTestRelay(t, protocol, func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Trailer", "X-Finished")
+				_, _ = io.WriteString(w, "data: first\n\n")
+				_ = http.NewResponseController(w).Flush()
+				select {
+				case <-finish:
+					w.Header().Set("X-Finished", "yes")
+					w.Header().Set(http.TrailerPrefix+"X-Late", "late")
+				case <-req.Context().Done():
+				}
+			})
+			client := responseTestClient(t, relay)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://origin.example/events", nil)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			first := make([]byte, len("data: first\n\n"))
+			if _, err := io.ReadFull(resp.Body, first); err != nil || string(first) != "data: first\n\n" {
+				t.Fatalf("first event=%q, err=%v", first, err)
+			}
+			close(finish)
+			if _, err := io.ReadAll(resp.Body); err != nil {
+				t.Fatal(err)
+			}
+			if resp.Trailer.Get("X-Finished") != "yes" || resp.Trailer.Get("X-Late") != "late" {
+				t.Fatalf("response trailers=%v", resp.Trailer)
+			}
+		})
+	}
+}
+
+func TestRelayAbortsTruncatedResponse(t *testing.T) {
+	for _, protocol := range []string{"h2", "h3"} {
+		t.Run(protocol, func(t *testing.T) {
+			abort := make(chan struct{})
+			relay := responseTestRelay(t, protocol, func(w http.ResponseWriter, req *http.Request) {
+				// Unknown length ensures the downstream must see a stream error,
+				// rather than relying on a Content-Length mismatch to detect loss.
+				_, _ = io.WriteString(w, "partial")
+				_ = http.NewResponseController(w).Flush()
+				select {
+				case <-abort:
+					panic(http.ErrAbortHandler)
+				case <-req.Context().Done():
+				}
+			})
+			client := responseTestClient(t, relay)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://origin.example/stream", nil)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			first := make([]byte, len("partial"))
+			if _, err := io.ReadFull(resp.Body, first); err != nil || string(first) != "partial" {
+				t.Fatalf("first chunk=%q, err=%v", first, err)
+			}
+			close(abort)
+			if body, err := io.ReadAll(resp.Body); err == nil {
+				t.Fatalf("truncated response ended successfully with tail %q", body)
+			}
+		})
 	}
 }
 

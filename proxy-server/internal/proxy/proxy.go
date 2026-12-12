@@ -296,9 +296,23 @@ func (r *Relay) handleHTTP(w http.ResponseWriter, req *http.Request) {
 
 	copyHeader(w.Header(), resp.Header)
 	stripHopByHopHeaders(w.Header())
+	announcedTrailers := make(map[string]bool, len(resp.Trailer))
+	for key := range resp.Trailer {
+		announcedTrailers[key] = true
+		w.Header().Add("Trailer", key)
+	}
+	if len(announcedTrailers) > 0 {
+		w.Header().Del("Content-Length")
+	}
 	w.WriteHeader(resp.StatusCode)
 
-	rx, copyErr := io.Copy(w, resp.Body)
+	// Unknown-length responses and SSE must reach the application while the
+	// origin is still writing. Flush errors also terminate the partial stream.
+	var dst io.Writer = w
+	if resp.ContentLength < 0 || strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		dst = proxywire.FlushWriter{Writer: w, Controller: http.NewResponseController(w)}
+	}
+	rx, copyErr := io.Copy(dst, resp.Body)
 	if copyErr != nil {
 		r.logger.Warn("proxy request",
 			zap.String("method", req.Method),
@@ -313,7 +327,22 @@ func (r *Relay) handleHTTP(w http.ResponseWriter, req *http.Request) {
 			zap.String("client", req.RemoteAddr),
 			zap.Error(copyErr),
 		)
-		return
+		// Returning normally would send a successful end-of-stream marker,
+		// hiding a truncated unknown-length origin response from the client.
+		panic(http.ErrAbortHandler)
+	}
+	if len(resp.Trailer) > 0 {
+		// Commit the body before installing trailer values so net/http cannot
+		// turn a small response into a Content-Length-delimited response.
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		for key, values := range resp.Trailer {
+			if !announcedTrailers[key] {
+				key = http.TrailerPrefix + key
+			}
+			w.Header()[key] = values
+		}
 	}
 
 	r.logger.Info("proxy request",
@@ -1015,7 +1044,7 @@ var hopByHopHeaders = []string{
 	"Proxy-Authorization",
 	"Proxy-Connection",
 	"Te",
-	"Trailers",
+	"Trailer",
 	"Transfer-Encoding",
 	"Upgrade",
 }
