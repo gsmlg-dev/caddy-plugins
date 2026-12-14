@@ -486,25 +486,45 @@ func failure(code string) protocol.Reply {
 	return protocol.Reply{Version: protocol.Version, Status: "error", Code: code, Message: code}
 }
 
-func relayTCP(ctx context.Context, stream io.ReadWriteCloser, target net.Conn) {
-	stop := context.AfterFunc(ctx, func() { _ = target.Close(); _ = stream.Close() })
+func relayTCP(ctx context.Context, stream io.ReadWriteCloser, target net.Conn) error {
+	abort := sync.OnceFunc(func() {
+		_ = target.Close()
+		// Closing a native QUIC or hijacked H3 stream only ends its send
+		// direction. Interrupt the other copy even if the peer stays idle.
+		if q, ok := stream.(interface{ CancelRead(quic.StreamErrorCode) }); ok {
+			q.CancelRead(0)
+		}
+		_ = stream.Close()
+	})
+	stop := context.AfterFunc(ctx, abort)
 	defer stop()
 	defer target.Close()
-	done := make(chan struct{})
+	done := make(chan error, 1)
 	go func() {
-		_, _ = io.Copy(target, stream)
-		if cw, ok := target.(interface{ CloseWrite() error }); ok {
-			_ = cw.CloseWrite()
+		_, err := io.Copy(target, stream)
+		if err == nil {
+			if cw, ok := target.(interface{ CloseWrite() error }); ok {
+				err = cw.CloseWrite()
+			}
 		}
-		close(done)
+		if err != nil {
+			_ = target.Close()
+		}
+		done <- err
 	}()
-	_, _ = io.Copy(stream, target)
-	_ = stream.Close()
-	select {
-	case <-done:
-	case <-ctx.Done():
-		_ = target.Close()
+	_, err := io.Copy(stream, target)
+	if err == nil {
+		if cw, ok := stream.(interface{ CloseWrite() error }); ok {
+			err = cw.CloseWrite()
+		} else {
+			// QUIC Stream.Close sends FIN only in the write direction.
+			err = stream.Close()
+		}
 	}
+	if err != nil {
+		abort()
+	}
+	return errors.Join(err, <-done)
 }
 
 var _ http.Handler = (*Engine)(nil)

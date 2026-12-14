@@ -137,6 +137,10 @@ process to start with `GODEBUG=http2xconnect=1` for CONNECT-IP/CONNECT-UDP over
 H2. Setting the variable after process initialization is insufficient. The
 private TCP POST endpoint does not need Extended CONNECT.
 
+Upgrade both clients and gateways for TCP uploads that continue after the
+target has finished sending. H2 and H3 negotiate response framing for this
+case. Older peers retain the raw response format and its half-close limitation.
+
 The initial Go implementation opens a transport connection per association.
 That makes lifetime and queue ownership explicit; it does not yet pool many
 associations into a single connection. Native wire contexts support pooling

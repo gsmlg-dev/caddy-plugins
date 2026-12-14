@@ -9,9 +9,11 @@ import (
 )
 
 const (
-	IPPath         = "/.well-known/masque/ip/*/*/"
-	TCPMethod      = "POST"
-	TCPContentType = "application/octet-stream"
+	IPPath             = "/.well-known/masque/ip/*/*/"
+	TCPMethod          = "POST"
+	TCPContentType     = "application/octet-stream"
+	TCPFramingHeader   = "X-VPN-TCP-Framing"
+	TCPFramingLength16 = "length16"
 )
 
 func UDPPath(target string) (string, error) { return BuildTargetPath("udp", target) }

@@ -509,7 +509,15 @@ type httpStream struct {
 
 func (s *httpStream) Read(p []byte) (int, error)  { return s.reader.Read(p) }
 func (s *httpStream) Write(p []byte) (int, error) { return s.writer.Write(p) }
-func (s *httpStream) CloseWrite() error           { return s.writer.Close() }
+func (s *httpStream) CloseWrite() error {
+	if err := s.writer.Close(); err != nil {
+		return err
+	}
+	if response, ok := s.reader.(*tcpResponse); ok {
+		return response.sentFIN()
+	}
+	return nil
+}
 func (s *httpStream) Close() error {
 	s.cancel()
 	_ = s.writer.Close()
@@ -550,7 +558,8 @@ func requestFor(ctx context.Context, r Remote, o protocol.Open) (*http.Request, 
 	if o.Mode != "tcp" {
 		req.Header.Set("Capsule-Protocol", "?1")
 	} else {
-		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Content-Type", protocol.TCPContentType)
+		req.Header.Set(protocol.TCPFramingHeader, protocol.TCPFramingLength16)
 	}
 	return req, nil
 }
@@ -585,6 +594,9 @@ func openHTTP(ctx context.Context, c *connection, r Remote, o protocol.Open) (*h
 			return nil, protocol.Reply{}, err
 		}
 		s.writer = s.h3
+		// SendRequestHeader writes only the headers. A nil Body makes
+		// quic-go advertise Content-Length: 0 for our streaming POST.
+		req.Body = http.NoBody
 		if err = s.h3.SendRequestHeader(req); err == nil {
 			resp, err = s.h3.ReadResponse()
 		}
@@ -614,6 +626,15 @@ func openHTTP(ctx context.Context, c *connection, r Remote, o protocol.Open) (*h
 	}
 	if err = protocol.ValidateHTTPReply(o, reply); err != nil {
 		return nil, reply, err
+	}
+	if o.Mode == "tcp" {
+		switch resp.Header.Get(protocol.TCPFramingHeader) {
+		case protocol.TCPFramingLength16:
+			s.reader = &tcpResponse{ReadCloser: resp.Body, cancel: cancel}
+		case "": // Older gateways send raw TCP bytes.
+		default:
+			return nil, reply, errors.New("unsupported TCP response framing")
+		}
 	}
 	ok = true
 	return s, reply, nil

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -284,13 +285,47 @@ func (w *flushWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// net/http ends both sides of an HTTP request on handler return. For
+// negotiated TCP streams a zero-length response frame signals target FIN
+// without closing the client's upload or canceling the request context.
 type httpDuplex struct {
-	io.Reader
-	io.Writer
-	close func() error
+	io.ReadCloser
+	w      http.ResponseWriter
+	framed bool
 }
 
-func (d *httpDuplex) Close() error { return d.close() }
+func (d *httpDuplex) Write(p []byte) (int, error) {
+	if !d.framed {
+		return (&flushWriter{d.w}).Write(p)
+	}
+	written := 0
+	for len(p) != 0 {
+		n := min(len(p), 65535)
+		var header [2]byte
+		binary.BigEndian.PutUint16(header[:], uint16(n))
+		if _, err := d.w.Write(header[:]); err != nil {
+			return written, err
+		}
+		sent, err := (&flushWriter{d.w}).Write(p[:n])
+		written += sent
+		if err != nil {
+			return written, err
+		}
+		if sent < n {
+			return written, io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return written, nil
+}
+
+func (d *httpDuplex) CloseWrite() error {
+	if !d.framed {
+		return d.Close()
+	}
+	_, err := (&flushWriter{d.w}).Write([]byte{0, 0})
+	return err
+}
 
 func (e *Engine) serveHTTPTCP(w http.ResponseWriter, r *http.Request, i *identity, open protocol.Open) {
 	conn, release, err := e.dialTCP(r.Context(), i, open.Target)
@@ -307,20 +342,30 @@ func (e *Engine) serveHTTPTCP(w http.ResponseWriter, r *http.Request, i *identit
 		return
 	}
 	w.Header().Set(protocol.ConfigHeader, encoded)
-	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Type", protocol.TCPContentType)
+	framed := r.Header.Get(protocol.TCPFramingHeader) == protocol.TCPFramingLength16
+	if framed {
+		w.Header().Set(protocol.TCPFramingHeader, protocol.TCPFramingLength16)
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_ = http.NewResponseController(w).Flush()
-	if r.ProtoMajor == 3 {
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		return
+	}
+	if !framed && r.ProtoMajor == 3 {
+		// Older clients stream the raw POST through the low-level H3 API.
 		if h, ok := unwrap(w).(http3.HTTPStreamer); ok {
 			stream := h.HTTPStream()
 			defer stream.CancelRead(0)
-			relayTCP(r.Context(), stream, conn)
+			_ = relayTCP(r.Context(), stream, conn)
 			return
 		}
 	}
-	duplex := &httpDuplex{Reader: r.Body, Writer: &flushWriter{w}, close: r.Body.Close}
-	relayTCP(r.Context(), duplex, conn)
+	duplex := &httpDuplex{ReadCloser: r.Body, w: w, framed: framed}
+	if err := relayTCP(r.Context(), duplex, conn); err != nil && framed && r.Context().Err() == nil {
+		// Don't translate a failed transfer into a clean HTTP end-of-stream.
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func sendIPConfiguration(write func(uint64, []byte) error, reply protocol.Reply) error {

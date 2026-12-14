@@ -25,12 +25,56 @@ impl Drop for TaskGuard {
 }
 
 pub struct ManagedStream {
-    pub io: tokio::io::DuplexStream,
-    pub task: tokio::task::JoinHandle<()>,
+    io: tokio::io::DuplexStream,
+    task: Option<tokio::task::JoinHandle<Result<()>>>,
+    read_eof: bool,
+    sent_fin: bool,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+impl ManagedStream {
+    fn new(io: tokio::io::DuplexStream, task: tokio::task::JoinHandle<Result<()>>) -> Self {
+        Self {
+            io,
+            task: Some(task),
+            read_eof: false,
+            sent_fin: false,
+            deadline: None,
+        }
+    }
+
+    // An application can drop the proxy immediately after both half-closes.
+    // First drain queued DATA and wait for the gateway's actual HTTP EOF.
+    fn poll_finish(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        let Some(task) = &mut self.task else {
+            return Poll::Ready(Ok(()));
+        };
+        if !(task.is_finished() || self.read_eof && self.sent_fin) {
+            return Poll::Ready(Ok(()));
+        }
+        if let Poll::Ready(result) = Pin::new(task).poll(cx) {
+            self.task = None;
+            return Poll::Ready(
+                result
+                    .map_err(std::io::Error::other)?
+                    .map_err(std::io::Error::other),
+            );
+        }
+        let deadline = self.deadline.get_or_insert_with(|| {
+            Box::pin(tokio::time::sleep(std::time::Duration::from_secs(10)))
+        });
+        std::task::ready!(deadline.as_mut().poll(cx));
+        Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()))
+    }
 }
 impl Drop for ManagedStream {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 impl AsyncRead for ManagedStream {
@@ -39,7 +83,13 @@ impl AsyncRead for ManagedStream {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        let space = buf.remaining();
+        std::task::ready!(Pin::new(&mut self.io).poll_read(cx, buf))?;
+        if space != 0 && buf.remaining() == space {
+            self.read_eof = true;
+            return self.poll_finish(cx);
+        }
+        std::task::Poll::Ready(Ok(()))
     }
 }
 impl AsyncWrite for ManagedStream {
@@ -60,7 +110,9 @@ impl AsyncWrite for ManagedStream {
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        std::task::ready!(Pin::new(&mut self.io).poll_shutdown(cx))?;
+        self.sent_fin = true;
+        self.poll_finish(cx)
     }
 }
 

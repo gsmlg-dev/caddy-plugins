@@ -138,10 +138,21 @@ expansion. Short `/.well-known/udp/{host}/{port}/` and
 `/.well-known/tcp/{host}/{port}/` aliases are accepted by the server helper.
 
 The private TCP POST profile uses `Content-Type: application/octet-stream`.
-After a 200 response, request-body bytes travel to the target TCP socket and
-response-body bytes travel back. Request-body EOF is a send-direction close,
-not permission to discard the response. This is not classic CONNECT and is not
-the CONNECT-TCP draft. Both ends explicitly implement this private profile.
+After a 200 response, the request body carries raw TCP bytes to the target.
+Request EOF closes the target's write side and leaves the response readable.
+
+Clients offer `X-VPN-TCP-Framing: length16` on TCP POST over H2 and H3.
+When the server echoes this header, each response frame contains a two-byte
+unsigned big-endian length and exactly that many bytes. Lengths 1–65535 carry
+TCP data. A zero length signals target FIN, so the client can report EOF while
+continuing to upload. The server ends the HTTP response after it has forwarded
+the request body and both directions have finished. Missing FIN, truncated
+frames and data after FIN are errors. Clients bound the wait for HTTP EOF to
+ten seconds once both directions have finished.
+
+When either peer omits the header, the response carries raw TCP bytes for
+compatibility. In that mode an early target FIN can end the whole exchange.
+Native QUIC streams use their own directional FIN without this framing.
 
 H2/H3 extended CONNECT requires `SETTINGS_ENABLE_CONNECT_PROTOCOL`. H3 packet
 transport additionally requires both QUIC DATAGRAM support and negotiated

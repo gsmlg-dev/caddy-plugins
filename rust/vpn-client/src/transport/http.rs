@@ -94,7 +94,7 @@ impl H3 {
             tasks: std::mem::take(&mut pending.0),
         })
     }
-    async fn request(&self, mode: &str, target: &str) -> Result<(H3Stream, Reply)> {
+    async fn request(&self, mode: &str, target: &str) -> Result<(H3Stream, ::http::Response<()>)> {
         let mut request = request(&self.config, mode, target)?;
         if mode != "tcp" {
             request.extensions_mut().insert(if mode == "ip" {
@@ -106,14 +106,14 @@ impl H3 {
         let mut sender = self.requests.clone();
         let mut stream = sender.send_request(request).await?;
         let response = stream.recv_response().await?;
-        let info = reply(&response, mode)?;
-        Ok((stream, info))
+        Ok((stream, response))
     }
     async fn packet(&self, mode: &str, target: &str) -> Result<PacketTunnel> {
         if mode == "ip" && self.connection.max_datagram_size().unwrap_or(0) < 1289 {
             bail!("QUIC DATAGRAM payload cannot carry the 1280 byte IP profile");
         }
-        let (stream, info) = self.request(mode, target).await?;
+        let (stream, response) = self.request(mode, target).await?;
+        let info = packet_reply(&response)?;
         let id = stream.id().into_inner();
         let (incoming, rx) = mpsc::channel(256);
         let (tx, mut outgoing) = mpsc::channel::<Bytes>(256);
@@ -181,7 +181,8 @@ impl Remote for H3 {
         self.packet("udp", target).await
     }
     async fn tcp(&self, target: &str) -> Result<Stream> {
-        let (stream, _) = self.request("tcp", target).await?;
+        let (stream, response) = self.request("tcp", target).await?;
+        let mut body = TcpResponse::new(&response)?;
         let (mut send, mut receive) = stream.split();
         let (local, bridge) = tokio::io::duplex(65536);
         let (mut read, mut write) = tokio::io::split(bridge);
@@ -201,14 +202,14 @@ impl Remote for H3 {
             let down = async {
                 while let Some(mut chunk) = receive.recv_data().await? {
                     let bytes = chunk.copy_to_bytes(chunk.remaining());
-                    write.write_all(&bytes).await?;
+                    body.push(&mut write, &bytes).await?;
                 }
-                write.shutdown().await?;
-                Ok::<_, anyhow::Error>(())
+                body.finish(&mut write).await
             };
-            let _ = tokio::try_join!(up, down);
+            tokio::try_join!(up, down)?;
+            Ok(())
         });
-        Ok(Box::new(ManagedStream { io: local, task }))
+        Ok(Box::new(ManagedStream::new(local, task)))
     }
 }
 impl Drop for H3 {
@@ -236,7 +237,16 @@ impl H2 {
         if socket.get_ref().1.alpn_protocol() != Some(b"h2") {
             bail!("server did not negotiate h2");
         }
+        Self::handshake(config, socket).await
+    }
+    async fn handshake(
+        config: &Outbound,
+        socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    ) -> Result<Self> {
         let (requests, connection) = h2::client::Builder::new()
+            // The peer's initial SETTINGS replaces this limit, even if it
+            // omits MAX_CONCURRENT_STREAMS. A TCP POST needs no extensions.
+            .initial_max_send_streams(0)
             .initial_window_size(1024 * 1024)
             .initial_connection_window_size(4 * 1024 * 1024)
             .max_header_list_size(65536)
@@ -254,9 +264,9 @@ impl H2 {
         let mut pending = TaskGuard(vec![driver]);
         // The transport is ready before any authenticated request is sent.
         let requests = requests.ready().await?;
-        while !requests.is_extended_connect_protocol_enabled() {
+        while requests.current_max_send_streams() == 0 {
             if closed.load(Ordering::Relaxed) {
-                bail!("H2 closed before Extended CONNECT SETTINGS");
+                bail!("H2 closed before accepting streams");
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -271,9 +281,12 @@ impl H2 {
         &self,
         mode: &str,
         target: &str,
-    ) -> Result<(h2::SendStream<Bytes>, h2::RecvStream, Reply)> {
+    ) -> Result<(h2::SendStream<Bytes>, ::http::Response<h2::RecvStream>)> {
         let mut request = request(&self.config, mode, target)?;
         if mode != "tcp" {
+            if !self.requests.is_extended_connect_protocol_enabled() {
+                bail!("H2 peer does not support Extended CONNECT for {mode}");
+            }
             request
                 .extensions_mut()
                 .insert(h2::ext::Protocol::from(if mode == "ip" {
@@ -284,12 +297,12 @@ impl H2 {
         }
         let mut sender = self.requests.clone().ready().await?;
         let (response, send) = sender.send_request(request, false)?;
-        let response = response.await?;
-        let info = reply(&response, mode)?;
-        Ok((send, response.into_body(), info))
+        Ok((send, response.await?))
     }
     async fn packet(&self, mode: &str, target: &str) -> Result<PacketTunnel> {
-        let (mut send, mut receive, info) = self.request(mode, target).await?;
+        let (mut send, response) = self.request(mode, target).await?;
+        let info = packet_reply(&response)?;
+        let mut receive = response.into_body();
         let is_ip = mode == "ip";
         let (incoming, rx) = mpsc::channel(256);
         let (tx, mut outgoing) = mpsc::channel::<Bytes>(256);
@@ -361,7 +374,9 @@ impl Remote for H2 {
         self.packet("udp", target).await
     }
     async fn tcp(&self, target: &str) -> Result<Stream> {
-        let (mut send, mut receive, _) = self.request("tcp", target).await?;
+        let (mut send, response) = self.request("tcp", target).await?;
+        let mut body = TcpResponse::new(&response)?;
+        let mut receive = response.into_body();
         let (local, bridge) = tokio::io::duplex(65536);
         let (mut read, mut write) = tokio::io::split(bridge);
         let task = tokio::spawn(async move {
@@ -381,15 +396,15 @@ impl Remote for H2 {
                 while let Some(data) = receive.data().await {
                     let data = data?;
                     let n = data.len();
-                    write.write_all(&data).await?;
+                    body.push(&mut write, &data).await?;
                     receive.flow_control().release_capacity(n)?;
                 }
-                write.shutdown().await?;
-                Ok::<_, anyhow::Error>(())
+                body.finish(&mut write).await
             };
-            let _ = tokio::try_join!(up, down);
+            tokio::try_join!(up, down)?;
+            Ok(())
         });
-        Ok(Box::new(ManagedStream { io: local, task }))
+        Ok(Box::new(ManagedStream::new(local, task)))
     }
 }
 impl Drop for H2 {
@@ -441,23 +456,81 @@ fn request(config: &Outbound, mode: &str, target: &str) -> Result<::http::Reques
         .uri(uri)
         .header("authorization", format!("Bearer {token}"));
     if mode == "tcp" {
-        builder = builder.header("content-type", "application/octet-stream");
+        builder = builder
+            .header("content-type", "application/octet-stream")
+            .header("x-vpn-tcp-framing", "length16");
     } else {
         builder = builder.header("capsule-protocol", "?1");
     }
     Ok(builder.body(())?)
 }
 
-fn reply<B>(response: &::http::Response<B>, mode: &str) -> Result<Reply> {
+// A logical FIN closes only the downstream side of the bridge. Keep the
+// HTTP request open until the user has finished uploading.
+struct TcpResponse {
+    framed: bool,
+    buffer: BytesMut,
+    fin: bool,
+}
+impl TcpResponse {
+    fn new<B>(response: &::http::Response<B>) -> Result<Self> {
+        if response.status() != ::http::StatusCode::OK {
+            bail!("VPN rejected TCP POST: HTTP {}", response.status());
+        }
+        let framed = match response.headers().get("x-vpn-tcp-framing") {
+            Some(value) if value == "length16" => true,
+            None => false,
+            _ => bail!("unsupported TCP response framing"),
+        };
+        Ok(Self {
+            framed,
+            buffer: BytesMut::new(),
+            fin: false,
+        })
+    }
+
+    async fn push(&mut self, dst: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()> {
+        if !self.framed {
+            dst.write_all(data).await?;
+            return Ok(());
+        }
+        self.buffer.extend_from_slice(data);
+        while !self.buffer.is_empty() {
+            if self.fin {
+                bail!("TCP response data after FIN");
+            }
+            if self.buffer.len() < 2 {
+                break;
+            }
+            let n = u16::from_be_bytes([self.buffer[0], self.buffer[1]]) as usize;
+            if self.buffer.len() < n + 2 {
+                break;
+            }
+            self.buffer.advance(2);
+            if n == 0 {
+                self.fin = true;
+                dst.shutdown().await?;
+            } else {
+                dst.write_all(&self.buffer.split_to(n)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish(&self, dst: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+        if self.framed && !self.fin {
+            bail!("truncated TCP response");
+        }
+        if !self.fin {
+            dst.shutdown().await?;
+        }
+        Ok(())
+    }
+}
+
+fn packet_reply<B>(response: &::http::Response<B>) -> Result<Reply> {
     if !response.status().is_success() {
         bail!("VPN rejected CONNECT: HTTP {}", response.status());
-    }
-    if mode == "tcp" {
-        return Ok(Reply {
-            version: 1,
-            status: "ok".into(),
-            ..Default::default()
-        });
     }
     if response
         .headers()
@@ -593,6 +666,66 @@ fn address_request() -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn tcp_response_decodes_split_frames_and_rejects_invalid_fin() {
+        let response = ::http::Response::builder()
+            .header("x-vpn-tcp-framing", "length16")
+            .body(())
+            .unwrap();
+        let mut body = TcpResponse::new(&response).unwrap();
+        let (mut input, mut output) = tokio::io::duplex(32);
+        for byte in b"\x00\x03abc\x00\x02de\x00\x00" {
+            body.push(&mut input, &[*byte]).await.unwrap();
+        }
+        let mut received = Vec::new();
+        output.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"abcde");
+        body.finish(&mut input).await.unwrap();
+        assert!(body.push(&mut input, b"x").await.is_err());
+
+        let mut truncated = TcpResponse::new(&response).unwrap();
+        truncated.push(&mut input, b"\x00\x02a").await.unwrap();
+        assert!(truncated.finish(&mut input).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tcp_response_without_framing_preserves_raw_bytes() {
+        let mut body = TcpResponse::new(&::http::Response::new(())).unwrap();
+        let mut dst = Vec::new();
+        body.push(&mut dst, b"\x00\x00raw").await.unwrap();
+        body.finish(&mut dst).await.unwrap();
+        assert_eq!(dst, b"\x00\x00raw");
+    }
+
+    #[tokio::test]
+    async fn h2_without_extended_connect_accepts_only_tcp_post() {
+        let config: Outbound = serde_json::from_value(serde_json::json!({
+            "address":"127.0.0.1:443", "server_name":"vpn.test", "token":"test"
+        }))
+        .unwrap();
+        let (client, server) = tokio::io::duplex(65536);
+        let peer = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server).await.unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            assert_eq!(request.method(), "POST");
+            respond
+                .send_response(::http::Response::new(()), true)
+                .unwrap();
+            assert!(connection.accept().await.is_none());
+        });
+        tokio::time::timeout(config.timeout(), async {
+            let remote = H2::handshake(&config, client).await.unwrap();
+            let _tcp = remote.tcp("example.test:443").await.unwrap();
+            for mode in ["ip", "udp"] {
+                let error = remote.request(mode, "example.test:53").await.err().unwrap();
+                assert!(error.to_string().contains("Extended CONNECT"));
+            }
+        })
+        .await
+        .unwrap();
+        peer.await.unwrap();
+    }
+
     #[test]
     fn connect_ip_capsules_require_same_effective_configuration() {
         let info = Reply {
