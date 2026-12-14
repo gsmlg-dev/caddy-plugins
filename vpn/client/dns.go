@@ -18,6 +18,8 @@ import (
 const (
 	maxPendingDNSQueries = 4096
 	pendingDNSLifetime   = 30 * time.Second
+	dnsResponseTimeout   = 5 * time.Second
+	maxNamesPerAddress   = 16
 )
 
 type dnsQueryKey struct {
@@ -145,7 +147,7 @@ func (c *Client) startDNS() error {
 			case limit <- struct{}{}:
 				go func(query []byte, peer net.Addr) {
 					defer func() { <-limit }()
-					response, err := c.exchangeDNS(c.ctx, query)
+					response, err := c.exchangeDNS(c.ctx, "udp", query)
 					if err == nil {
 						_, _ = udp.WriteTo(response, peer)
 					}
@@ -165,9 +167,11 @@ func (c *Client) startDNS() error {
 				go func() {
 					defer conn.Close()
 					defer func() { <-limit }()
-					_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+					stop := context.AfterFunc(c.ctx, func() { _ = conn.Close() })
+					defer stop()
 					var size [2]byte
 					for {
+						_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 						if _, err := io.ReadFull(conn, size[:]); err != nil {
 							return
 						}
@@ -179,10 +183,11 @@ func (c *Client) startDNS() error {
 						if _, err := io.ReadFull(conn, query); err != nil {
 							return
 						}
-						response, err := c.exchangeDNS(c.ctx, query)
+						response, err := c.exchangeDNS(c.ctx, "tcp", query)
 						if err != nil {
 							return
 						}
+						_ = conn.SetWriteDeadline(time.Now().Add(dnsResponseTimeout))
 						binary.BigEndian.PutUint16(size[:], uint16(len(response)))
 						if _, err = conn.Write(append(size[:], response...)); err != nil {
 							return
@@ -197,51 +202,68 @@ func (c *Client) startDNS() error {
 	return nil
 }
 
-func (c *Client) exchangeDNS(parent context.Context, raw []byte) ([]byte, error) {
+func (c *Client) exchangeDNS(parent context.Context, network string, raw []byte) ([]byte, error) {
 	var query dnsmessage.Message
 	if err := query.Unpack(raw); err != nil || query.Header.Response || len(query.Questions) != 1 {
 		return nil, errors.New("invalid DNS question")
 	}
-	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
-	defer cancel()
-	name, err := c.choose(c.cfg.DNSOutbound)
+	outbound := c.cfg.DNSOutbound
+	if outbound == "" {
+		meta, err := c.metadata(network, c.cfg.DNSUpstream, "dns")
+		if err != nil {
+			return dnsFailure(query), nil
+		}
+		meta.Domain = query.Questions[0].Name.String()
+		outbound = c.engine.Match(meta).Outbound
+	}
+	name, err := c.choose(outbound)
 	if err != nil {
 		return dnsFailure(query), nil
 	}
-	// Keep DNS responses within the default DATAGRAM MTU. TCP is used for a
-	// truncated DNS response on the same chosen egress, never a different node.
-	for i := range query.Additionals {
-		if query.Additionals[i].Header.Type == dnsmessage.TypeOPT && uint16(query.Additionals[i].Header.Class) > 1232 {
-			query.Additionals[i].Header.Class = dnsmessage.Class(1232)
+	// Keep UDP responses within the default DATAGRAM MTU. Retry a
+	// truncated response over TCP on the same chosen egress.
+	if network == "udp" {
+		for i := range query.Additionals {
+			if query.Additionals[i].Header.Type == dnsmessage.TypeOPT && uint16(query.Additionals[i].Header.Class) > 1232 {
+				query.Additionals[i].Header.Class = dnsmessage.Class(1232)
+			}
 		}
 	}
 	request, err := query.Pack()
 	if err != nil {
 		return nil, err
 	}
-	session, err := c.dialUDPOutbound(ctx, name, c.cfg.DNSUpstream)
-	if err != nil {
-		return dnsFailure(query), nil
-	}
-	defer session.Close()
-	if err = session.WritePacket(ctx, request); err != nil {
-		return dnsFailure(query), nil
-	}
-	response, err := session.ReadPacket(ctx)
-	if err != nil {
-		return dnsFailure(query), nil
-	}
+	var response []byte
 	var answer dnsmessage.Message
-	if err = answer.Unpack(response); err != nil || !validDNSResponse(query, answer) {
-		return dnsFailure(query), nil
+	if network == "udp" {
+		ctx, cancel := c.dnsExchangeContext(parent, name)
+		defer cancel()
+		session, err := c.dialUDPOutbound(ctx, name, c.cfg.DNSUpstream)
+		if err != nil {
+			return dnsFailure(query), nil
+		}
+		defer session.Close()
+		replyCtx, stop := context.WithTimeout(ctx, dnsResponseTimeout)
+		defer stop()
+		if err = session.WritePacket(replyCtx, request); err != nil {
+			return dnsFailure(query), nil
+		}
+		response, err = session.ReadPacket(replyCtx)
+		if err != nil || answer.Unpack(response) != nil || !validDNSResponse(query, answer) {
+			return dnsFailure(query), nil
+		}
 	}
-	if answer.Header.Truncated {
+	if network == "tcp" || answer.Header.Truncated {
+		ctx, cancel := c.dnsExchangeContext(parent, name)
+		defer cancel()
 		conn, err := c.dialTCPOutbound(ctx, name, c.cfg.DNSUpstream)
 		if err != nil {
 			return dnsFailure(query), nil
 		}
 		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		defer stop()
+		_ = conn.SetDeadline(time.Now().Add(dnsResponseTimeout))
 		frame := binary.BigEndian.AppendUint16(nil, uint16(len(request)))
 		frame = append(frame, request...)
 		if _, err = conn.Write(frame); err != nil {
@@ -262,6 +284,16 @@ func (c *Client) exchangeDNS(parent context.Context, raw []byte) ([]byte, error)
 	c.rememberDNS(query, answer)
 	return response, nil
 }
+
+// Each configured transport may consume its dial timeout before the next
+// attempt. Allow another interval for the authenticated open, then the DNS
+// response timeout. Direct connections keep the original five-second budget.
+func (c *Client) dnsExchangeContext(parent context.Context, name string) (context.Context, context.CancelFunc) {
+	r := c.cfg.Outbounds[name]
+	setup := time.Duration(len(r.Protocols)+1) * time.Duration(r.DialTimeoutMS) * time.Millisecond
+	return context.WithTimeout(parent, setup+dnsResponseTimeout)
+}
+
 func validDNSResponse(q, a dnsmessage.Message) bool {
 	return a.Header.Response && a.Header.ID == q.Header.ID && len(a.Questions) == 1 && a.Questions[0] == q.Questions[0]
 }
@@ -274,6 +306,14 @@ func dnsFailure(q dnsmessage.Message) []byte {
 	q.Additionals = nil
 	raw, _ := q.Pack()
 	return raw
+}
+
+func (entry domainEntry) prune(now time.Time) {
+	for name, expiry := range entry.names {
+		if !expiry.After(now) {
+			delete(entry.names, name)
+		}
+	}
 }
 
 func (c *Client) rememberDNS(q, a dnsmessage.Message) {
@@ -314,12 +354,8 @@ func (c *Client) rememberDNS(q, a dnsmessage.Message) {
 	}
 	if len(c.domains) >= 8192 {
 		for ip, entry := range c.domains {
-			for name, expiry := range entry.names {
-				if !expiry.After(now) {
-					delete(entry.names, name)
-				}
-			}
-			if len(entry.names) == 0 {
+			entry.prune(now)
+			if len(entry.names) == 0 && !entry.overflowUntil.After(now) {
 				delete(c.domains, ip)
 			}
 		}
@@ -349,10 +385,15 @@ func (c *Client) rememberDNS(q, a dnsmessage.Message) {
 			}
 			entry = domainEntry{names: map[string]time.Time{}}
 		}
-		if len(entry.names) >= 16 {
-			continue
+		if len(entry.names) >= maxNamesPerAddress {
+			entry.prune(now)
 		}
-		entry.names[domain] = now.Add(time.Duration(ttl) * time.Second)
+		expiry := now.Add(time.Duration(ttl) * time.Second)
+		if _, known := entry.names[domain]; known || len(entry.names) < maxNamesPerAddress {
+			entry.names[domain] = expiry
+		} else if expiry.After(entry.overflowUntil) {
+			entry.overflowUntil = expiry
+		}
 		c.domains[ip] = entry
 	}
 }
@@ -364,6 +405,9 @@ func (c *Client) domainFor(ip netip.Addr) string {
 		return ""
 	}
 	now := time.Now()
+	if entry.overflowUntil.After(now) {
+		return ""
+	}
 	name := ""
 	for candidate, expiry := range entry.names {
 		if !expiry.After(now) {

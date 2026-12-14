@@ -170,7 +170,7 @@ pub async fn route(
                 if !flows.contains_key(&key){
                     if flows.len()>=8192{expire_flows(&mut flows,&mut reverse,now);if flows.len()>=8192{continue;}}
                     let mut meta=Metadata{src_ip:key.src.to_string(),dst_ip:key.dst.to_string(),src_port:key.src_port,dst_port:key.dst_port,network:parsed.network.into(),inbound:"tun".into(),..Default::default()};
-                    if let Some(entry)=engine.dns_cache.read().unwrap().get(&key.dst)&& entry.expires>now{meta.domain=entry.domain.clone();}
+                    meta.domain=engine.domain_for(key.dst,now);
                     if key.protocol==17&&key.dst_port==53&& let Some(message)=dns_message(&packet,&parsed)&& let Some(question)=message.queries().first(){meta.domain=question.name().to_utf8().trim_end_matches('.').to_ascii_lowercase();}
                     let decision=engine.policy.decide(&meta);let selection=engine.select(&decision.outbound).await;let Ok((name,remote))=selection else{continue};
                     if !sessions.contains_key(&name){

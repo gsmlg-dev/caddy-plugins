@@ -48,31 +48,31 @@ fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|s| (*s).to_owned()).collect()
 }
 
+async fn resolve_hosts(config: &mut Config) -> Result<BTreeSet<IpAddr>> {
+    let mut addresses = BTreeSet::new();
+    for outbound in config.outbounds.values_mut() {
+        let first = tokio::net::lookup_host(&outbound.address)
+            .await?
+            .next()
+            .context("VPN endpoint resolved to no addresses")?;
+        outbound.address = first.to_string();
+        addresses.insert(first.ip());
+    }
+    // DIRECT binds its DNS sockets to the physical interface. A host route
+    // here would also bypass the TUN for unrelated traffic to the resolver.
+    let upstream = tokio::net::lookup_host(&config.dns_upstream)
+        .await?
+        .next()
+        .context("DNS upstream resolved to no addresses")?;
+    config.dns_upstream = upstream.to_string();
+    Ok(addresses)
+}
+
 /// Resolve before installing routes; pin outer VPN connections to numeric hosts.
 /// Host bypasses belong to this guard and never replace existing routes.
 pub async fn prepare(config: &mut Config) -> Result<RouteGuard> {
+    let addresses = resolve_hosts(config).await?;
     let configure = config.tun.as_ref().is_some_and(|t| t.configure);
-    let mut addresses = BTreeSet::new();
-    for outbound in config.outbounds.values_mut() {
-        let resolved: Vec<_> = tokio::net::lookup_host(&outbound.address).await?.collect();
-        let first = resolved
-            .first()
-            .context("VPN endpoint resolved to no addresses")?;
-        outbound.address = first.to_string();
-        for address in resolved {
-            addresses.insert(address.ip());
-        }
-    }
-    let upstreams: Vec<_> = tokio::net::lookup_host(&config.dns_upstream)
-        .await?
-        .collect();
-    config.dns_upstream = upstreams
-        .first()
-        .context("DNS upstream resolved to no addresses")?
-        .to_string();
-    for address in upstreams {
-        addresses.insert(address.ip());
-    }
     if !configure {
         return Ok(RouteGuard::default());
     }
@@ -258,6 +258,21 @@ fn split_default(route: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn only_vpn_endpoints_get_physical_host_routes() {
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "outbounds": {"edge": {"address":"192.0.2.4:443", "server_name":"vpn.test", "token":"test"}},
+            "default_outbound":"edge",
+            "tun":{"name":"vpn0", "configure":true}
+        }))
+        .unwrap();
+        let expected = BTreeSet::from(["192.0.2.4".parse().unwrap()]);
+        assert_eq!(resolve_hosts(&mut config).await.unwrap(), expected);
+        config.dns_upstream = "[2001:db8::1]:53".into();
+        config.dns_outbound = "direct".into();
+        assert_eq!(resolve_hosts(&mut config).await.unwrap(), expected);
+    }
+
     #[test]
     fn defaults_preserve_original_default() {
         assert_eq!(split_default("0.0.0.0/0"), ["0.0.0.0/1", "128.0.0.0/1"]);

@@ -1,14 +1,163 @@
 package client
 
 import (
+	"context"
 	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/rules"
 	"golang.org/x/net/dns/dnsmessage"
 )
+
+func TestDNSCacheOverflowKeepsSharedAddressAmbiguous(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &Client{}
+		ip := netip.MustParseAddr("192.0.2.7")
+		remember := func(name string, ttl uint32) {
+			query := dnsTestQuery(t, 1, name)
+			c.rememberDNS(query, dnsmessage.Message{Answers: []dnsmessage.Resource{dnsTestA(t, name, ip.String(), ttl)}})
+		}
+		remember("direct.example.", 15)
+		for i := 1; i < maxNamesPerAddress; i++ {
+			remember(fmt.Sprintf("short%d.example.", i), 1)
+		}
+		remember("direct.example.", 60) // A full cache must still refresh a tracked name.
+		remember("private.example.", 30)
+		remember("other.example.", 10)
+		if n := len(c.domains[ip].names); n != maxNamesPerAddress {
+			t.Fatalf("cache has %d names, want %d", n, maxNamesPerAddress)
+		}
+		time.Sleep(11 * time.Second)
+		if got := c.domainFor(ip); got != "" {
+			t.Errorf("untracked live names must prevent routing by %q", got)
+		}
+		time.Sleep(20 * time.Second)
+		if got := c.domainFor(ip); got != "direct.example" {
+			t.Fatalf("unique domain after expiry = %q", got)
+		}
+	})
+}
+
+func TestDNSOutboundPolicy(t *testing.T) {
+	upstream, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	var requests atomic.Int32
+	go func() {
+		var buf [512]byte
+		for {
+			n, addr, err := upstream.ReadFrom(buf[:])
+			if err != nil {
+				return
+			}
+			requests.Add(1)
+			buf[2] |= 0x80 // Echo the question with the response bit set.
+			_, _ = upstream.WriteTo(buf[:n], addr)
+		}
+	}()
+	query := dnsTestQuery(t, 17, "Policy.Example.")
+	raw, err := query.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		kind, value, override string
+		allowed               bool
+	}{
+		{"INBOUND", "dns", "", false},
+		{"DOMAIN", "policy.example", "", false},
+		{"IP-CIDR", "127.0.0.0/8", "", false},
+		{"NETWORK", "udp", "", false},
+		{"INBOUND", "http", "", true},
+		{"INBOUND", "dns", "DIRECT", true},
+		{"INBOUND", "http", "REJECT", false},
+	} {
+		t.Run(tc.kind+"/"+tc.value+"/"+tc.override, func(t *testing.T) {
+			c, err := New(Config{
+				DNSListen: "127.0.0.1:0", DNSUpstream: upstream.LocalAddr().String(), DNSOutbound: tc.override,
+				DefaultOutbound: "DIRECT", Rules: []rules.Rule{{Type: tc.kind, Value: tc.value, Outbound: "REJECT"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := requests.Load()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			response, err := c.exchangeDNS(ctx, "udp", raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var answer dnsmessage.Message
+			if err := answer.Unpack(response); err != nil || !validDNSResponse(query, answer) {
+				t.Fatalf("invalid DNS response: %v", err)
+			}
+			wantCode, wantRequests := dnsmessage.RCodeServerFailure, int32(0)
+			if tc.allowed {
+				wantCode, wantRequests = dnsmessage.RCodeSuccess, 1
+			}
+			if n := requests.Load() - before; n != wantRequests || answer.RCode != wantCode {
+				t.Fatalf("upstream requests = %d, response = %v, want %d and %v", n, answer.RCode, wantRequests, wantCode)
+			}
+		})
+	}
+}
+
+func TestDNSTCPPolicyAndCancellation(t *testing.T) {
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	c, err := New(Config{
+		DNSListen: "127.0.0.1:0", DNSUpstream: listener.Addr().String(), DefaultOutbound: "REJECT",
+		Rules: []rules.Rule{{Type: "NETWORK", Value: "tcp", Outbound: "DIRECT"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := dnsTestQuery(t, 19, "tcp.example.")
+	raw, err := query.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan []byte, 1)
+	go func() {
+		response, _ := c.exchangeDNS(ctx, "tcp", raw)
+		done <- response
+	}()
+	_ = listener.SetDeadline(time.Now().Add(2 * time.Second))
+	conn, err := listener.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(conn, make([]byte, len(raw)+2)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case response := <-done:
+		var answer dnsmessage.Message
+		if err := answer.Unpack(response); err != nil || !validDNSResponse(query, answer) || answer.RCode != dnsmessage.RCodeServerFailure {
+			t.Fatalf("expected SERVFAIL on cancellation, got %+v, %v", answer.Header, err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("DNS kept waiting for the TCP response after cancellation")
+	}
+}
 
 func dnsTestName(t *testing.T, value string) dnsmessage.Name {
 	t.Helper()

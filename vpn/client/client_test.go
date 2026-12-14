@@ -27,6 +27,37 @@ func TestInvalidConfigurationFailsBeforeNetwork(t *testing.T) {
 	}
 }
 
+func TestNewOwnsConfiguration(t *testing.T) {
+	cfg := Config{
+		Outbounds:       map[string]Remote{"edge": {Address: "127.0.0.1:443", ServerName: "vpn.test", Token: "test-token-long-enough", Protocols: []string{"h2"}}},
+		Groups:          map[string]Group{"chosen": {Type: "select", Members: []string{"edge"}}},
+		DefaultOutbound: "chosen",
+		TUN:             &device.Config{Routes: []string{"192.0.2.0/24"}},
+		Rules:           []rules.Rule{{Type: "DOMAIN", Value: "vpn.test", Outbound: "chosen"}},
+		RuleSets:        map[string][]rules.Rule{"local": {{Type: "DOMAIN", Value: "host.test"}}},
+	}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := cfg.Groups["chosen"]; g.Selected != "" || g.IntervalSeconds != 0 {
+		t.Error("New applied group defaults to the caller's configuration")
+	}
+	cfg.Groups["chosen"].Members[0] = "direct"
+	cfg.Outbounds["edge"].Protocols[0] = "quic"
+	cfg.TUN.Routes[0] = "0.0.0.0/0"
+	cfg.Rules[0].Outbound = "direct"
+	cfg.RuleSets["local"][0].Value = "other.test"
+	delete(cfg.Groups, "chosen")
+	delete(cfg.Outbounds, "edge")
+	g := c.cfg.Groups["chosen"]
+	protocols := c.cfg.Outbounds["edge"].Protocols
+	if g.Selected != "edge" || len(g.Members) != 1 || g.Members[0] != "edge" || len(protocols) != 1 || protocols[0] != "h2" ||
+		c.cfg.TUN.Routes[0] != "192.0.2.0/24" || c.cfg.Rules[0].Outbound != "chosen" || c.cfg.RuleSets["local"][0].Value != "host.test" {
+		t.Fatal("the client retained caller-owned configuration")
+	}
+}
+
 func TestPolicyDeniedTargetDoesNotMarkServerUnhealthy(t *testing.T) {
 	c := &Client{health: map[string]health{}, cfg: Config{Outbounds: map[string]Remote{"one": {}, "two": {}}, Groups: map[string]Group{"fallback": {Type: "fallback", Members: []string{"one", "two"}}}}}
 	c.recordHealth("one", &protocol.RemoteError{Code: "denied", Message: "target denied"}, 0)

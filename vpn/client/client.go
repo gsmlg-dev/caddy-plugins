@@ -54,7 +54,10 @@ type health struct {
 	latency   time.Duration
 	checkedAt time.Time
 }
-type domainEntry struct{ names map[string]time.Time }
+type domainEntry struct {
+	names         map[string]time.Time
+	overflowUntil time.Time // Untracked names still prevent a unique match.
+}
 type Client struct {
 	cfg            Config
 	engine         *rules.Engine
@@ -83,12 +86,13 @@ type Client struct {
 }
 
 // New validates and compiles the configuration without opening network sockets.
-func New(cfg Config) (*Client, error) {
+func New(input Config) (*Client, error) {
 	// Copy caller-owned maps and slices before producing a reusable runtime.
-	data, err := json.Marshal(cfg)
+	data, err := json.Marshal(input)
 	if err != nil {
 		return nil, err
 	}
+	var cfg Config
 	if err = json.Unmarshal(data, &cfg); err != nil {
 		return nil, err
 	}
@@ -99,9 +103,14 @@ func New(cfg Config) (*Client, error) {
 		if name == "" || special(name) {
 			return nil, fmt.Errorf("reserved outbound name %q", name)
 		}
-		if _, _, err := r.prepare(); err != nil {
+		prepared, _, err := r.prepare()
+		if err != nil {
 			return nil, fmt.Errorf("outbound %s: %w", name, err)
 		}
+		// Keep dial defaults for DNS timeout budgeting, but never persist
+		// credentials resolved from TokenEnv during validation.
+		r.Protocols, r.DialTimeoutMS = prepared.Protocols, prepared.DialTimeoutMS
+		cfg.Outbounds[name] = r
 	}
 	exists := func(name string) bool {
 		_, r := cfg.Outbounds[name]
@@ -176,10 +185,7 @@ func New(cfg Config) (*Client, error) {
 		if _, _, err = protocol.ParseTarget(cfg.DNSUpstream); err != nil {
 			return nil, fmt.Errorf("dns_upstream: %w", err)
 		}
-		if cfg.DNSOutbound == "" {
-			cfg.DNSOutbound = cfg.DefaultOutbound
-		}
-		if !exists(cfg.DNSOutbound) {
+		if cfg.DNSOutbound != "" && !exists(cfg.DNSOutbound) {
 			return nil, errors.New("unknown dns_outbound")
 		}
 	}
@@ -484,9 +490,10 @@ func (c *Client) dialUDPOutbound(ctx context.Context, name, target string) (Pack
 	return s, err
 }
 func (c *Client) recordHealth(name string, err error, latency time.Duration) {
-	// A denied target does not imply an unhealthy endpoint or authorize replay.
+	// A policy or certificate failure must not promote a fallback such as
+	// DIRECT on the next request.
 	var remote *protocol.RemoteError
-	if errors.As(err, &remote) {
+	if errors.As(err, &remote) || isCertificateError(err) {
 		return
 	}
 	c.mu.Lock()

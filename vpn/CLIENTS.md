@@ -56,7 +56,7 @@ assigned addresses, routes and DNS settings from the server. The examples use
 | `socks_listen` | Optional numeric loopback address; supports TCP CONNECT and UDP ASSOCIATE |
 | `http_listen` | Optional numeric loopback address; supports CONNECT and ordinary forward HTTP |
 | `dns_listen` | Optional UDP and TCP DNS listener on the same loopback address |
-| `dns_upstream` / `dns_outbound` | Explicit upstream DNS target and selected node/group |
+| `dns_upstream` / `dns_outbound` | Upstream DNS target and optional outbound override for the local DNS listener |
 | `tun` | Optional Linux device configuration; absence means proxy mode |
 | `direct_device` | Explicit packet backend for TUN `DIRECT`; see the routing requirements below |
 | `egress_interface` | Linux physical interface for direct sockets; inferred before installing configured TUN routes when absent |
@@ -75,7 +75,7 @@ socket opening, DNS, and health checks run outside the rule engine.
 
 Rule-set members contain matchers only. A top-level `RULE-SET` rule supplies
 their action. Missing sets, cycles, invalid types and unknown outbounds fail
-validation. Inbound names are `socks`, `http`, and `tun`.
+validation. Inbound names are `socks`, `http`, `dns`, and `tun`.
 
 `select` uses its configured `selected` member. `fallback` selects the first
 eligible member. `url-test` requires an explicit HTTP(S) probe URL; there is no
@@ -91,8 +91,12 @@ determine the rule. This version does not implement fake-IP DNS or promise to
 recover domain names from arbitrary encrypted traffic. Applications using
 independent DoH may therefore match IP rules rather than domain rules. The local
 DNS listener does not automatically become the host resolver; the TUN may use
-server-assigned DNS through its IP session. `dns_outbound` controls queries sent
-to the local DNS listener. Hostname resolution for a `DIRECT` SOCKS/HTTP socket
+server-assigned DNS through its IP session. An explicit `dns_outbound` overrides
+the rules for the local DNS listener. Otherwise each query uses the normal
+rules with inbound `dns`, the query name, the listener protocol and the
+upstream address and port. The Go client budgets connection setup separately
+from its five-second DNS response timeout so H2 can follow two UDP timeouts.
+Hostname resolution for a `DIRECT` SOCKS/HTTP socket
 uses the physical network's resolver (or a numeric `dns_upstream`); it does not
 inherit that tunnel DNS policy. A loopback resolver stub is contacted locally.
 

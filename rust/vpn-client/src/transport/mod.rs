@@ -152,7 +152,14 @@ pub fn terminal(error: &anyhow::Error) -> bool {
 }
 fn security_failure(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        if cause.is::<rustls::Error>() {
+        // tokio-rustls wraps TLS failures in io::Error. Its source() may
+        // skip the inner error itself, so inspect the payload explicitly.
+        if cause.is::<rustls::Error>()
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::get_ref)
+                .is_some_and(|inner| inner.is::<rustls::Error>())
+        {
             return true;
         }
         if let Some(error) = cause.downcast_ref::<quinn::ConnectionError>() {
@@ -265,6 +272,13 @@ mod tests {
             rustls::CertificateError::UnknownIssuer,
         ));
         assert!(security_failure(&certificate));
+        let wrapped = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        );
+        assert!(security_failure(
+            &anyhow::Error::new(wrapped).context("TLS handshake")
+        ));
         let network =
             anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
         assert!(!security_failure(&network));

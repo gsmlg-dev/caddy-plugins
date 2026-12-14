@@ -27,6 +27,82 @@ pub struct Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn terminal_errors_do_not_promote_direct_on_the_next_attempt() {
+        let engine = Engine::new(serde_json::from_value(serde_json::json!({
+            "outbounds":{"edge":{"address":"127.0.0.1:443","server_name":"vpn.test","token":"test","ca_file":"."}},
+            "groups":{"auto":{"type":"fallback","members":["edge","direct"]}},
+            "default_outbound":"auto"
+        })).unwrap()).unwrap();
+        for _ in 0..2 {
+            let error = engine
+                .select("auto")
+                .await
+                .err()
+                .expect("fell back to DIRECT");
+            assert!(transport::terminal(&error));
+        }
+    }
+    #[test]
+    fn shared_ip_does_not_select_direct_by_the_last_dns_answer() {
+        let engine = Engine::new(
+            serde_json::from_value(serde_json::json!({
+                "rules":[{"type":"DOMAIN","value":"direct.test","outbound":"DIRECT"}],
+                "default_outbound":"REJECT"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ip = "192.0.2.7".parse().unwrap();
+        let lookup = || engine.metadata("192.0.2.7:443", "tcp", "tun").unwrap();
+        engine.remember_dns(ip, "Private.TEST.".into(), 30);
+        engine.remember_dns(ip, "private.test".into(), 30);
+        assert_eq!(lookup().domain, "private.test");
+        engine.remember_dns(ip, "direct.test".into(), 60);
+        assert!(lookup().domain.is_empty());
+        assert_eq!(engine.policy.decide(&lookup()).outbound, "reject");
+        let now = Instant::now();
+        assert_eq!(
+            engine.domain_for(ip, now + Duration::from_secs(31)),
+            "direct.test"
+        );
+        assert!(
+            engine
+                .domain_for(ip, now + Duration::from_secs(61))
+                .is_empty()
+        );
+        engine.remember_dns(ip, "direct.test".into(), 0);
+        assert_eq!(lookup().domain, "private.test");
+    }
+
+    #[test]
+    fn overflow_keeps_shared_ips_ambiguous_until_untracked_answers_expire() {
+        let engine = Engine::new(
+            serde_json::from_value(serde_json::json!({"default_outbound":"reject"})).unwrap(),
+        )
+        .unwrap();
+        let ip = "2001:db8::7".parse().unwrap();
+        engine.remember_dns(ip, "first.test".into(), 60);
+        for n in 1..MAX_NAMES_PER_ADDRESS {
+            engine.remember_dns(ip, format!("{n}.test"), 1);
+        }
+        engine.remember_dns(ip, "overflow.test".into(), 30);
+        assert_eq!(
+            engine.dns_cache.read().unwrap()[&ip].names.len(),
+            MAX_NAMES_PER_ADDRESS
+        );
+        let now = Instant::now();
+        assert!(
+            engine
+                .domain_for(ip, now + Duration::from_secs(2))
+                .is_empty()
+        );
+        assert_eq!(
+            engine.domain_for(ip, now + Duration::from_secs(31)),
+            "first.test"
+        );
+    }
+
     #[test]
     fn url_test_never_prefers_stale_failure_latency_over_confirmed_health() {
         let config:Config=serde_json::from_value(serde_json::json!({"outbounds":{"old":{"address":"127.0.0.1:443","server_name":"localhost","token":"test"},"healthy":{"address":"127.0.0.1:443","server_name":"localhost","token":"test"},"unknown":{"address":"127.0.0.1:443","server_name":"localhost","token":"test"}},"groups":{"auto":{"type":"url-test","members":["old","healthy","unknown"],"url":"https://example.test/"}},"default_outbound":"auto"})).unwrap();
@@ -50,10 +126,20 @@ mod tests {
         assert_eq!(engine.candidates("auto"), ["healthy", "unknown", "old"]);
     }
 }
-#[derive(Clone)]
+const MAX_DNS_ADDRESSES: usize = 65536;
+const MAX_NAMES_PER_ADDRESS: usize = 16;
+
+#[derive(Clone, Default)]
 pub struct DnsEntry {
-    pub domain: String,
-    pub expires: Instant,
+    pub names: BTreeMap<String, Instant>,
+    // Untracked names still prevent an IP from identifying a unique domain.
+    overflow_until: Option<Instant>,
+}
+impl DnsEntry {
+    fn has_live_names(&self, now: Instant) -> bool {
+        self.overflow_until.is_some_and(|expiry| expiry > now)
+            || self.names.values().any(|expiry| *expiry > now)
+    }
 }
 
 pub struct Engine {
@@ -96,11 +182,7 @@ impl Engine {
         match host.parse::<IpAddr>() {
             Ok(ip) => {
                 meta.dst_ip = ip.to_string();
-                if let Some(entry) = self.dns_cache.read().unwrap().get(&ip)
-                    && entry.expires > Instant::now()
-                {
-                    meta.domain = entry.domain.clone();
-                }
+                meta.domain = self.domain_for(ip, Instant::now());
             }
             Err(_) => meta.domain = host,
         };
@@ -132,6 +214,9 @@ impl Engine {
                 *remote = Some(connection.clone());
                 Ok(connection)
             }
+            // A terminal failure must not make DIRECT the first candidate
+            // on the next request to the same fallback group.
+            Err(error) if transport::terminal(&error) => Err(error),
             Err(error) => {
                 self.health.write().unwrap().insert(
                     name.into(),
@@ -288,26 +373,45 @@ impl Engine {
     }
     pub fn remember_dns(&self, address: IpAddr, domain: String, ttl: u32) {
         let now = Instant::now();
+        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
         let mut cache = self.dns_cache.write().unwrap();
         if ttl == 0 {
-            cache.remove(&address);
+            if let Some(entry) = cache.get_mut(&address) {
+                entry.names.remove(&domain);
+                if !entry.has_live_names(now) {
+                    cache.remove(&address);
+                }
+            }
             return;
         }
-        if cache.len() >= 65536 {
-            cache.retain(|_, v| v.expires > now);
-            if cache.len() >= 65536
-                && let Some(key) = cache.keys().next().copied()
-            {
-                cache.remove(&key);
+        if cache.len() >= MAX_DNS_ADDRESSES && !cache.contains_key(&address) {
+            cache.retain(|_, entry| entry.has_live_names(now));
+            if cache.len() >= MAX_DNS_ADDRESSES {
+                return;
             }
         }
-        cache.insert(
-            address,
-            DnsEntry {
-                domain: domain.trim_end_matches('.').to_ascii_lowercase(),
-                expires: now + Duration::from_secs(ttl.min(86400) as u64),
-            },
-        );
+        let entry = cache.entry(address).or_default();
+        entry.names.retain(|_, expiry| *expiry > now);
+        let expiry = now + Duration::from_secs(ttl.min(86400) as u64);
+        if entry.names.len() == MAX_NAMES_PER_ADDRESS && !entry.names.contains_key(&domain) {
+            entry.overflow_until = entry.overflow_until.max(Some(expiry));
+            return;
+        }
+        entry.names.insert(domain, expiry);
+    }
+    pub(crate) fn domain_for(&self, address: IpAddr, now: Instant) -> String {
+        let cache = self.dns_cache.read().unwrap();
+        let Some(entry) = cache.get(&address) else {
+            return String::new();
+        };
+        if entry.overflow_until.is_some_and(|expiry| expiry > now) {
+            return String::new();
+        }
+        let mut live = entry.names.iter().filter(|(_, expiry)| **expiry > now);
+        match (live.next(), live.next()) {
+            (Some((name, _)), None) => name.clone(),
+            _ => String::new(),
+        }
     }
     pub async fn probe_url(&self, name: &str, url: &str) -> Result<Health> {
         let started = Instant::now();
@@ -403,6 +507,7 @@ impl Engine {
                             .await;
                             let health = match result {
                                 Ok(Ok(h)) => h,
+                                Ok(Err(error)) if transport::terminal(&error) => continue,
                                 _ => Health {
                                     healthy: false,
                                     latency_ms: 0,

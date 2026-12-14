@@ -178,15 +178,19 @@ func connect(ctx context.Context, r Remote, tc *tls.Config) (*connection, error)
 			return c, nil
 		}
 		_ = c.close()
-		var verify *tls.CertificateVerificationError
-		var unknown x509.UnknownAuthorityError
-		var hostname x509.HostnameError
-		if errors.As(err, &verify) || errors.As(err, &unknown) || errors.As(err, &hostname) {
+		if isCertificateError(err) {
 			return nil, err
 		}
 		failures = append(failures, fmt.Errorf("%s: %w", p, err))
 	}
 	return nil, &BeforeOpenError{Err: errors.Join(failures...)}
+}
+
+func isCertificateError(err error) bool {
+	var verify *tls.CertificateVerificationError
+	var unknown x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	return errors.As(err, &verify) || errors.As(err, &unknown) || errors.As(err, &hostname)
 }
 
 // DialPacket opens an IP or UDP association. A separate connection per

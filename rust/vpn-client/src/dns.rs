@@ -236,8 +236,8 @@ mod tests {
         remember_answers(&engine, &message(17));
         let cache = engine.dns_cache.read().unwrap();
         let entry = &cache[&"192.0.2.8".parse().unwrap()];
-        assert_eq!(entry.domain, "app.example");
-        assert!(entry.expires.duration_since(start) < Duration::from_secs(18));
+        assert_eq!(entry.names.len(), 1);
+        assert!(entry.names["app.example"].duration_since(start) < Duration::from_secs(18));
         assert!(!cache.contains_key(&"192.0.2.9".parse().unwrap()));
         drop(cache);
         remember_answers(&engine, &message(0));
