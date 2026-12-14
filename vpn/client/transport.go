@@ -454,14 +454,18 @@ func (s *packetSession) validateConfiguration(cap protocol.Capsule) error {
 		if err != nil {
 			return err
 		}
-		want := map[string]bool{}
-		for _, a := range s.info.Addresses {
-			want[a] = true
+		want := map[netip.Prefix]bool{}
+		for _, raw := range s.info.Addresses {
+			prefix, err := netip.ParsePrefix(raw)
+			if err != nil {
+				return err
+			}
+			want[prefix] = true
 		}
-		got := map[string]bool{}
+		got := map[netip.Prefix]bool{}
 		for _, a := range addresses {
 			if !a.Prefix.Addr().IsUnspecified() {
-				got[a.Prefix.String()] = true
+				got[a.Prefix] = true
 			}
 		}
 		if len(want) != len(got) {
@@ -631,8 +635,8 @@ func DialTCP(ctx context.Context, remote Remote, target string) (net.Conn, error
 		return nil, err
 	}
 	var stream io.ReadWriteCloser
-	var reply protocol.Reply
 	if c.protocol == "quic" {
+		var reply protocol.Reply
 		str, e := c.q.OpenStreamSync(ctx)
 		err = e
 		if err == nil {
@@ -648,7 +652,11 @@ func DialTCP(ctx context.Context, remote Remote, target string) (net.Conn, error
 			_ = str.SetDeadline(time.Time{})
 		}
 	} else {
-		stream, reply, err = openHTTP(ctx, c, r, o)
+		var hs *httpStream
+		hs, _, err = openHTTP(ctx, c, r, o)
+		if err == nil {
+			stream = hs
+		}
 	}
 	if err != nil {
 		_ = c.close()
