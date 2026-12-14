@@ -2,6 +2,7 @@ package vpn
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -66,10 +67,37 @@ www.example.com {
 	if cfg.Identities["laptop"].Device.Name != "vpn-home" || !cfg.Identities["laptop"].Device.Configure {
 		t.Fatalf("device configuration lost: %+v", cfg)
 	}
+	if got := cfg.Identities["laptop"].AllowedPorts; !slices.Equal(got, []uint16{53, 443}) {
+		t.Fatalf("allowed ports = %v, want [53 443]", got)
+	}
 	httpJSON := string(doc.Apps["http"])
 	for _, want := range []string{`"wrapper":"vpn"`, `"handler":"vpn"`, `www.example.com`, `"server":"home"`} {
 		if !strings.Contains(httpJSON, want) {
 			t.Fatalf("missing %s in HTTP adapters: %s", want, httpJSON)
+		}
+	}
+}
+
+func TestCaddyfileRejectsEmptyAllowedPorts(t *testing.T) {
+	t.Setenv("VPN_TEST_PORTS", "")
+	for _, directive := range []string{"allowed_ports", "allowed_ports {$VPN_TEST_PORTS}", "allowed_ports 443\n                allowed_ports"} {
+		input := `{
+    vpn {
+        server home {
+            server_names vpn.example.com
+            identity laptop {
+                token test-secret-at-least-32-characters
+                modes tcp
+                allowed_cidrs 10.0.0.0/8
+                ` + directive + `
+            }
+        }
+    }
+}
+`
+		_, _, err := caddyconfig.GetAdapter("caddyfile").Adapt([]byte(input), nil)
+		if err == nil || !strings.Contains(err.Error(), "allowed_ports") {
+			t.Errorf("expected allowed_ports error for %q, got %v", directive, err)
 		}
 	}
 }

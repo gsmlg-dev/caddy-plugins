@@ -24,7 +24,7 @@ type Identity struct {
 	Token        string        `json:"token"`
 	Modes        []string      `json:"modes"`
 	AllowedCIDRs []string      `json:"allowed_cidrs"`
-	AllowedPorts []uint16      `json:"allowed_ports,omitempty"`
+	AllowedPorts []uint16      `json:"allowed_ports,omitzero"`
 	Addresses    []string      `json:"addresses,omitempty"`
 	Routes       []string      `json:"routes,omitempty"`
 	DNS          []string      `json:"dns,omitempty"`
@@ -123,6 +123,9 @@ func compile(c Config) (*configuration, error) {
 				return nil, fmt.Errorf("invalid allowed_cidrs: %q", raw)
 			}
 			i.networks = append(i.networks, prefix.Masked())
+		}
+		if p.AllowedPorts != nil && len(p.AllowedPorts) == 0 {
+			return nil, errors.New("allowed_ports must include at least one port when specified")
 		}
 		for _, port := range p.AllowedPorts {
 			if port == 0 {

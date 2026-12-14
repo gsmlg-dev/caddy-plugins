@@ -157,7 +157,7 @@ Each identity has the following fields:
 | `token` | Required unique secret, 16–8192 bytes; Caddy environment placeholders are supported. |
 | `modes` | Explicit list drawn from `ip`, `tcp`, `udp`. |
 | `allowed_cidrs` | Required explicit destination networks. There is no default allow-all. |
-| `allowed_ports` | Optional TCP/UDP destination port allowlist. Omission permits ports within allowed CIDRs. |
+| `allowed_ports` | Optional TCP/UDP port allowlist. Omission permits all ports within allowed CIDRs. An empty directive or empty JSON array fails validation. |
 | `addresses` | Client-owned source addresses, each `/32` or `/128`; required for IP mode. |
 | `routes`, `dns` | Network configuration advertised to this client. |
 | `device` | Server-side TUN configuration; distinct from the client's assigned addresses. |

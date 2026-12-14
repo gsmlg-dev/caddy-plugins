@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"net"
 	"testing"
 )
@@ -86,5 +87,28 @@ func TestResolvedDestinationIsNumericAndACLChecked(t *testing.T) {
 	got, err := i.resolve(context.Background(), net.DefaultResolver, "127.0.0.1:443")
 	if err != nil || got != "127.0.0.1:443" {
 		t.Fatalf("checked target=%q err=%v", got, err)
+	}
+}
+
+func TestRejectExplicitlyEmptyAllowedPorts(t *testing.T) {
+	cfg := testConfig()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("omitted allowed_ports: %v", err)
+	}
+	p := cfg.Identities["alice"]
+	p.AllowedPorts = []uint16{}
+	cfg.Identities["alice"] = p
+	// The Caddyfile adapter re-encodes identities loaded from JSON before
+	// provisioning. An explicitly empty array must survive that round trip.
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Config
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Validate() == nil || decoded.Validate() == nil {
+		t.Fatal("empty port list silently allowed every port")
 	}
 }

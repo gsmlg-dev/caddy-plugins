@@ -180,7 +180,11 @@ func parseIdentity(d *caddyfile.Dispenser) (server.Identity, error) {
 		case "allowed_cidrs":
 			identity.AllowedCIDRs = d.RemainingArgs()
 		case "allowed_ports":
-			for _, raw := range d.RemainingArgs() {
+			ports := d.RemainingArgs()
+			if len(ports) == 0 {
+				return identity, d.ArgErr()
+			}
+			for _, raw := range ports {
 				port, err := strconv.ParseUint(raw, 10, 16)
 				if err != nil || port == 0 {
 					return identity, d.Err("invalid allowed port")
