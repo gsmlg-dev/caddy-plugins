@@ -1,0 +1,640 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "domain-case-trailing-dot",
+      "rules": [
+        {
+          "type": "DOMAIN",
+          "value": "Example.COM",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "domain": "EXAMPLE.com."
+      },
+      "expected": {
+        "outbound": "proxy-a",
+        "rule_index": 0
+      }
+    },
+    {
+      "name": "suffix-root",
+      "rules": [
+        {
+          "type": "DOMAIN-SUFFIX",
+          "value": "example.com",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "domain": "example.com"
+      },
+      "expected": {
+        "outbound": "proxy-a",
+        "rule_index": 0
+      }
+    },
+    {
+      "name": "suffix-subdomain",
+      "rules": [
+        {
+          "type": "DOMAIN-SUFFIX",
+          "value": "example.com",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "domain": "a.example.com"
+      },
+      "expected": {
+        "outbound": "proxy-a",
+        "rule_index": 0
+      }
+    },
+    {
+      "name": "suffix-label-boundary",
+      "rules": [
+        {
+          "type": "DOMAIN-SUFFIX",
+          "value": "example.com",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "domain": "badexample.com"
+      },
+      "expected": {
+        "outbound": "reject",
+        "rule_index": -1
+      }
+    },
+    {
+      "name": "keyword",
+      "rules": [
+        {
+          "type": "DOMAIN-KEYWORD",
+          "value": "EXAMPLE",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "domain": "myexample.org"
+      },
+      "expected": {
+        "outbound": "proxy-a",
+        "rule_index": 0
+      }
+    },
+    {
+      "name": "unknown-domain-fails-closed",
+      "rules": [
+        {
+          "type": "DOMAIN-SUFFIX",
+          "value": "example.com",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "dst_ip": "198.51.100.1"
+      },
+      "expected": {
+        "outbound": "reject",
+        "rule_index": -1
+      }
+    },
+    {
+      "name": "ipv4-cidr",
+      "rules": [
+        {
+          "type": "IP-CIDR",
+          "value": "10.0.0.1/8",
+          "outbound": "DIRECT"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "dst_ip": "10.1.2.3"
+      },
+      "expected": {
+        "outbound": "direct",
+        "rule_index": 0
+      }
+    },
+    {
+      "name": "ipv6-cidr",
+      "rules": [
+        {
+          "type": "IP-CIDR",
+          "value": "2001:db8::/32",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "dst_ip": "2001:db8:1::5"
+      },
+      "expected": {
+        "outbound": "proxy-a",
+        "rule_index": 0
+      }
+    },
+    {
+      "name": "mapped-ipv4",
+      "rules": [
+        {
+          "type": "IP-CIDR",
+          "value": "10.0.0.0/8",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "dst_ip": "::ffff:10.2.3.4"
+      },
+      "expected": {
+        "outbound": "proxy-a",
+        "rule_index": 0
+      }
+    },
+    {
+      "name": "source-cidr",
+      "rules": [
+        {
+          "type": "SRC-IP-CIDR",
+          "value": "192.0.2.0/24",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "src_ip": "192.0.2.5",
+        "dst_ip": "203.0.113.1"
+      },
+      "expected": {
+        "outbound": "proxy-a",
+        "rule_index": 0
+      }
+    },
+    {
+      "name": "network-inner-udp",
+      "rules": [
+        {
+          "type": "NETWORK",
+          "value": "UDP",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "network": "udp"
+      },
+      "expected": {
+        "outbound": "proxy-a",
+        "rule_index": 0
+      }
+    },
+    {
+      "name": "network-not-outer",
+      "rules": [
+        {
+          "type": "NETWORK",
+          "value": "udp",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "network": "tcp"
+      },
+      "expected": {
+        "outbound": "reject",
+        "rule_index": -1
+      }
+    },
+    {
+      "name": "port-list",
+      "rules": [
+        {
+          "type": "DST-PORT",
+          "value": "53,443,8000-8080",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "network": "tcp",
+        "dst_port": 8050
+      },
+      "expected": {
+        "outbound": "proxy-a",
+        "rule_index": 0
+      }
+    },
+    {
+      "name": "port-does-not-match-icmp",
+      "rules": [
+        {
+          "type": "DST-PORT",
+          "value": "53",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "network": "icmp",
+        "dst_port": 53
+      },
+      "expected": {
+        "outbound": "reject",
+        "rule_index": -1
+      }
+    },
+    {
+      "name": "first-match",
+      "rules": [
+        {
+          "type": "DOMAIN-SUFFIX",
+          "value": "example.com",
+          "outbound": "REJECT"
+        },
+        {
+          "type": "MATCH",
+          "value": "",
+          "outbound": "proxy-b"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "domain": "api.example.com"
+      },
+      "expected": {
+        "outbound": "reject",
+        "rule_index": 0
+      }
+    },
+    {
+      "name": "match-fallback",
+      "rules": [
+        {
+          "type": "NETWORK",
+          "value": "udp",
+          "outbound": "proxy-a"
+        },
+        {
+          "type": "MATCH",
+          "value": "",
+          "outbound": "DIRECT"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "network": "tcp"
+      },
+      "expected": {
+        "outbound": "direct",
+        "rule_index": 1
+      }
+    },
+    {
+      "name": "default-preserves-name",
+      "rules": [],
+      "rule_sets": {},
+      "default_outbound": "Regional VPN",
+      "metadata": {
+        "network": "tcp"
+      },
+      "expected": {
+        "outbound": "Regional VPN",
+        "rule_index": -1
+      }
+    },
+    {
+      "name": "rule-set-or",
+      "rules": [
+        {
+          "type": "RULE-SET",
+          "value": "local",
+          "outbound": "direct"
+        }
+      ],
+      "rule_sets": {
+        "local": [
+          {
+            "type": "DOMAIN-SUFFIX",
+            "value": "internal.example",
+            "outbound": ""
+          },
+          {
+            "type": "IP-CIDR",
+            "value": "10.0.0.0/8",
+            "outbound": ""
+          }
+        ]
+      },
+      "default_outbound": "reject",
+      "metadata": {
+        "dst_ip": "10.8.2.1"
+      },
+      "expected": {
+        "outbound": "direct",
+        "rule_index": 0
+      }
+    },
+    {
+      "name": "nested-rule-set",
+      "rules": [
+        {
+          "type": "RULE-SET",
+          "value": "outer",
+          "outbound": "proxy-b"
+        }
+      ],
+      "rule_sets": {
+        "outer": [
+          {
+            "type": "RULE-SET",
+            "value": "inner",
+            "outbound": ""
+          }
+        ],
+        "inner": [
+          {
+            "type": "DOMAIN-SUFFIX",
+            "value": "example.com",
+            "outbound": ""
+          }
+        ]
+      },
+      "default_outbound": "reject",
+      "metadata": {
+        "domain": "host.example.com"
+      },
+      "expected": {
+        "outbound": "proxy-b",
+        "rule_index": 0
+      }
+    },
+    {
+      "name": "empty-rule-set",
+      "rules": [
+        {
+          "type": "RULE-SET",
+          "value": "empty",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {
+        "empty": []
+      },
+      "default_outbound": "reject",
+      "metadata": {},
+      "expected": {
+        "outbound": "reject",
+        "rule_index": -1
+      }
+    },
+    {
+      "name": "inbound-name",
+      "rules": [
+        {
+          "type": "INBOUND",
+          "value": "socks",
+          "outbound": "DIRECT"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "inbound": "socks",
+        "network": "tcp"
+      },
+      "expected": {
+        "outbound": "direct",
+        "rule_index": 0
+      }
+    },
+    {
+      "name": "inbound-different",
+      "rules": [
+        {
+          "type": "INBOUND",
+          "value": "socks",
+          "outbound": "DIRECT"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject",
+      "metadata": {
+        "inbound": "http"
+      },
+      "expected": {
+        "outbound": "reject",
+        "rule_index": -1
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "unknown-type",
+      "rules": [
+        {
+          "type": "GEOIP",
+          "value": "CN",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject"
+    },
+    {
+      "name": "invalid-cidr",
+      "rules": [
+        {
+          "type": "IP-CIDR",
+          "value": "not-a-prefix",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject"
+    },
+    {
+      "name": "invalid-port",
+      "rules": [
+        {
+          "type": "DST-PORT",
+          "value": "65536",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject"
+    },
+    {
+      "name": "zero-port",
+      "rules": [
+        {
+          "type": "DST-PORT",
+          "value": "0",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject"
+    },
+    {
+      "name": "backwards-range",
+      "rules": [
+        {
+          "type": "DST-PORT",
+          "value": "90-80",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject"
+    },
+    {
+      "name": "outer-network",
+      "rules": [
+        {
+          "type": "NETWORK",
+          "value": "quic",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject"
+    },
+    {
+      "name": "missing-rule-set",
+      "rules": [
+        {
+          "type": "RULE-SET",
+          "value": "missing",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject"
+    },
+    {
+      "name": "recursive-set",
+      "rules": [
+        {
+          "type": "RULE-SET",
+          "value": "a",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {
+        "a": [
+          {
+            "type": "RULE-SET",
+            "value": "b",
+            "outbound": ""
+          }
+        ],
+        "b": [
+          {
+            "type": "RULE-SET",
+            "value": "a",
+            "outbound": ""
+          }
+        ]
+      },
+      "default_outbound": "reject"
+    },
+    {
+      "name": "set-has-action",
+      "rules": [
+        {
+          "type": "RULE-SET",
+          "value": "a",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {
+        "a": [
+          {
+            "type": "MATCH",
+            "value": "",
+            "outbound": "direct"
+          }
+        ]
+      },
+      "default_outbound": "reject"
+    },
+    {
+      "name": "match-has-value",
+      "rules": [
+        {
+          "type": "MATCH",
+          "value": "bad",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject"
+    },
+    {
+      "name": "empty-outbound",
+      "rules": [
+        {
+          "type": "MATCH",
+          "value": "",
+          "outbound": ""
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject"
+    },
+    {
+      "name": "unicode-domain",
+      "rules": [
+        {
+          "type": "DOMAIN",
+          "value": "例子.com",
+          "outbound": "proxy-a"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject"
+    },
+    {
+      "name": "empty-inbound",
+      "rules": [
+        {
+          "type": "INBOUND",
+          "value": "",
+          "outbound": "direct"
+        }
+      ],
+      "rule_sets": {},
+      "default_outbound": "reject"
+    }
+  ]
+}

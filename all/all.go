@@ -11,4 +11,5 @@ import (
 	_ "github.com/gsmlg-dev/caddy-plugins/proxy-server"
 	_ "github.com/gsmlg-dev/caddy-plugins/proxydump"
 	_ "github.com/gsmlg-dev/caddy-plugins/storage/s3"
+	_ "github.com/gsmlg-dev/caddy-plugins/vpn"
 )

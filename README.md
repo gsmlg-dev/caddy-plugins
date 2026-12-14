@@ -15,8 +15,9 @@ GSMLG's Caddy plugins, maintained in one Go module with independently selectable
 | IP Location | [ip-location](ip-location/) | `ip_location`, `http.handlers.ip_location` | Match and log client locations using a shared, automatically updated DB-IP database or a local MMDB |
 | Forward proxy | [forwardproxy](forwardproxy/) | `http.handlers.forward_proxy` | Authenticated forward proxy with HTTP/3 and HTTP/2, TLS SNI routing, and destination checks |
 | Proxy server | [proxy-server](proxy-server/) | `http.handlers.proxy_client`, `http.handlers.proxy_pac`, `http.handlers.proxy_server` | Local HTTP and CONNECT relay, PAC rules, and a TLS SNI-selected remote proxy with HTTP/3 support |
+| VPN | [vpn](vpn/) | `vpn`, `http.handlers.vpn`, `caddy.packetconns.vpn` | Authenticated L3 VPN and TCP/UDP proxy, native QUIC DATAGRAM, HTTP/3 and HTTP/2 fallback, Go and Rust clients |
 
-Each plugin can be selected separately. The [all](all/) package imports all nine.
+Each plugin can be selected separately. The [all](all/) package imports all ten.
 
 Each plugin's README describes its configuration and inherited limitations.
 Migration does not imply a new production-readiness or external-service audit.
@@ -76,6 +77,9 @@ go vet ./...
 The build check compiles each plugin separately and then `all`,
 checks registration, and checks that single-plugin binaries do not pull in the
 other plugins. It uses the Caddy version selected by the root module.
+
+The VPN also has an independent [Rust client workspace](rust/) and
+[cross-language/privileged verification instructions](vpn/CLIENTS.md#verification).
 
 ## Migration
 

@@ -14,6 +14,8 @@ blanket license to all imported code.
 | IP Location draft | No repository-level LICENSE found | Historical source retained |
 | Proxy server relay and PAC generator | MIT, copyright 2026 GSMLG CI | [proxy-server/LICENSE](proxy-server/LICENSE), [source snapshot](https://github.com/gsmlg-ci/proxy-server/tree/17896166bae37145321e621d54a8dbe7a212e405) |
 | Embedded gfwlist rules | LGPL 2.1, as stated in the decoded list header | [license](proxy-server/LICENSE.gfwlist), [original list and notices](proxy-server/gfwlist.txt) |
+| VPN protocol, server, Go client and adapters | MIT; original code in this repository | [vpn/LICENSE](vpn/LICENSE) |
+| Rust VPN protocol, rules and client | MIT; independent implementation in this repository | [rust/LICENSE](rust/LICENSE) |
 
 Third-party Go and frontend dependencies retain their respective licenses.
 See [docs/MIGRATION.md](docs/MIGRATION.md) for the exact repository snapshots.

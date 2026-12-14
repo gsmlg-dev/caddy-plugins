@@ -1,0 +1,21 @@
+{
+  "outbounds": {
+    "home": {
+      "address": "vpn.example.com:443",
+      "server_name": "vpn.example.com",
+      "token_env": "CADDY_VPN_TOKEN",
+      "protocols": ["quic", "h3", "h2"]
+    }
+  },
+  "rules": [
+    {"type": "DOMAIN-SUFFIX", "value": "invalid", "outbound": "REJECT"},
+    {"type": "MATCH", "outbound": "home"}
+  ],
+  "default_outbound": "home",
+  "tun": {"name": "caddyvpn0", "mtu": 1280, "configure": true},
+  "socks_listen": "127.0.0.1:1080",
+  "http_listen": "127.0.0.1:8080",
+  "dns_listen": "127.0.0.1:5353",
+  "dns_upstream": "1.1.1.1:53",
+  "dns_outbound": "home"
+}

@@ -1,0 +1,176 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
+	"github.com/quic-go/quic-go"
+)
+
+type nativeSession struct {
+	engine       *Engine
+	conn         *quic.Conn
+	mu           sync.Mutex
+	identity     string
+	associations map[uint64]*association
+	nextID       uint64
+	workers      sync.WaitGroup
+}
+
+func (e *Engine) serveNative(conn *quic.Conn) {
+	s := &nativeSession{engine: e, conn: conn, associations: make(map[uint64]*association), nextID: 1}
+	go s.receiveDatagrams()
+	limit := make(chan struct{}, 256)
+acceptLoop:
+	for {
+		stream, err := conn.AcceptStream(conn.Context())
+		if err != nil {
+			break
+		}
+		select {
+		case limit <- struct{}{}:
+		case <-conn.Context().Done():
+			stream.CancelRead(0)
+			break acceptLoop
+		}
+		s.workers.Add(1)
+		go func() { defer s.workers.Done(); defer func() { <-limit }(); s.handleStream(stream) }()
+	}
+	s.mu.Lock()
+	for _, a := range s.associations {
+		_ = a.Close()
+	}
+	s.mu.Unlock()
+	s.workers.Wait()
+}
+
+func (s *nativeSession) receiveDatagrams() {
+	for {
+		data, err := s.conn.ReceiveDatagram(s.conn.Context())
+		if err != nil {
+			return
+		}
+		id, p, err := protocol.DecodeDatagram(data)
+		if err != nil {
+			continue
+		}
+		s.mu.Lock()
+		a := s.associations[id]
+		s.mu.Unlock()
+		if a != nil {
+			_ = a.Write(s.conn.Context(), p)
+		}
+	}
+}
+
+func (s *nativeSession) handleStream(stream *quic.Stream) {
+	defer stream.Close()
+	defer stream.CancelRead(0)
+	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var open protocol.Open
+	if err := protocol.ReadControl(stream, &open); err != nil {
+		_ = protocol.WriteControl(stream, failure("bad_request"))
+		return
+	}
+	_ = stream.SetReadDeadline(time.Time{})
+	i, err := s.engine.authorize(open)
+	if err != nil {
+		_ = protocol.WriteControl(stream, failure("unauthorized"))
+		return
+	}
+	s.mu.Lock()
+	if s.identity != "" && s.identity != i.name {
+		s.mu.Unlock()
+		_ = protocol.WriteControl(stream, failure("identity_mismatch"))
+		return
+	}
+	s.identity = i.name
+	s.mu.Unlock()
+	if open.Mode == "tcp" {
+		conn, release, err := s.engine.dialTCP(s.conn.Context(), i, open.Target)
+		if err != nil {
+			_ = protocol.WriteControl(stream, failure("destination_denied"))
+			return
+		}
+		defer release()
+		defer conn.Close()
+		if err = protocol.WriteControl(stream, protocol.Reply{Version: protocol.Version, Status: "ok", SessionID: newSessionID()}); err != nil {
+			return
+		}
+		relayTCP(s.conn.Context(), stream, conn)
+		return
+	}
+	if !s.conn.ConnectionState().SupportsDatagrams.Remote {
+		_ = protocol.WriteControl(stream, failure("datagrams_required"))
+		return
+	}
+	a, err := s.engine.openAssociation(s.conn.Context(), i, open, 1280)
+	if err != nil {
+		_ = protocol.WriteControl(stream, failure("association_denied"))
+		return
+	}
+	defer a.Close()
+	s.mu.Lock()
+	id := uint64(0)
+	if open.Mode == "udp" {
+		id = s.nextID
+		s.nextID++
+		if id > protocol.MaxVarint {
+			s.mu.Unlock()
+			return
+		}
+	}
+	if old, exists := s.associations[id]; exists && !old.closed.Load() {
+		s.mu.Unlock()
+		_ = protocol.WriteControl(stream, failure("context_busy"))
+		return
+	}
+	a.reply.ContextID = id
+	s.associations[id] = a
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.associations[id] == a {
+			delete(s.associations, id)
+		}
+		s.mu.Unlock()
+	}()
+	if err = protocol.WriteControl(stream, a.reply); err != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(s.conn.Context())
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { _ = a.Close(); stream.CancelRead(0) })
+	defer stop()
+	readDone := make(chan struct{})
+	go func() { defer close(readDone); defer cancel(); var one [1]byte; _, _ = stream.Read(one[:]) }()
+	for {
+		p, err := a.Read(ctx)
+		if err != nil {
+			break
+		}
+		if a.mode == "ip" && len(p) > a.reply.MTU {
+			continue
+		}
+		frame, err := protocol.EncodeDatagram(id, p)
+		if err != nil {
+			continue
+		}
+		if err = s.conn.SendDatagram(frame); err != nil {
+			var tooLarge *quic.DatagramTooLargeError
+			if errors.As(err, &tooLarge) {
+				_ = s.conn.CloseWithError(2, "path MTU insufficient; reconnect using HTTP capsules")
+			}
+			break
+		}
+	}
+	cancel()
+	stream.CancelRead(0)
+	<-readDone
+}
+
+var _ io.ReadWriteCloser = (*quic.Stream)(nil)
