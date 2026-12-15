@@ -224,3 +224,100 @@ fn decode_hex(value: &str) -> Result<Vec<u8>> {
 fn encode_hex(value: &[u8]) -> String {
     value.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn proxy_run_starts_with_an_unresolvable_node_and_uses_fallback() -> Result<()> {
+        let upstream = TcpListener::bind("127.0.0.1:0").await?;
+        let target = upstream.local_addr()?;
+        let upstream_task = tokio::spawn(async move {
+            let (socket, _) = upstream.accept().await?;
+            let mut socket = tokio::io::BufReader::new(socket);
+            let mut line = String::new();
+            loop {
+                use tokio::io::AsyncBufReadExt;
+                line.clear();
+                if socket.read_line(&mut line).await? == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            socket
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let reservation = TcpListener::bind("127.0.0.1:0").await?;
+        let address = reservation.local_addr()?;
+        drop(reservation);
+        let path = std::env::temp_dir().join(format!(
+            "vpn-proxy-startup-{}-{}.json",
+            std::process::id(),
+            address.port()
+        ));
+        let config = serde_json::json!({
+            "outbounds":{"unavailable":{"address":"[invalid]:443", "server_name":"vpn.test", "token":"test", "dial_timeout_ms":20}},
+            "groups":{"auto":{"type":"fallback", "members":["unavailable", "direct"]}},
+            "default_outbound":"auto", "http_listen":address.to_string(), "dns_upstream":"[invalid]:53"
+        });
+        std::fs::write(&path, serde_json::to_vec(&config)?)?;
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _config = Remove(path.clone());
+        let (exit, mut exited) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let result = execute(Cli {
+                config: Some(path),
+                outbound: None,
+                protocol: None,
+                command: Command::Run,
+            })
+            .await;
+            let _ = exit.send(result);
+        });
+        let guard = TaskGuard(vec![task]);
+        let mut socket = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    result = &mut exited => bail!("proxy exited before listener startup: {:?}", result),
+                    result = tokio::net::TcpStream::connect(address) => match result {
+                        Ok(socket) => return Ok(socket),
+                        Err(_) => tokio::task::yield_now().await,
+                    },
+                }
+            }
+        }).await??;
+        socket
+            .write_all(
+                format!(
+                    "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut response)).await??;
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert!(response.ends_with(b"ok"));
+        upstream_task.await??;
+        for task in &guard.0 {
+            task.abort();
+        }
+        let mut guard = guard;
+        for task in guard.0.drain(..) {
+            let _ = task.await;
+        }
+        Ok(())
+    }
+}
