@@ -236,10 +236,10 @@ func TestTUNBoundsGlobalQueueAndWorkers(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.mu.Lock()
-		pending = f.pending
+		pending, workers = f.pending, len(f.workers)
 		f.mu.Unlock()
-		if pending != 0 {
-			t.Fatalf("shutdown retained %d queued packets", pending)
+		if pending != 0 || workers != 0 {
+			t.Fatalf("shutdown retained %d queued packets and %d workers", pending, workers)
 		}
 	})
 }
@@ -494,6 +494,54 @@ func TestTUNFailedOpenDiscardsWaitingPacketsWithoutReplay(t *testing.T) {
 		c.mu.Unlock()
 		if retained || markedUnhealthy {
 			t.Fatal("policy denial retained pending flows or promoted fallback")
+		}
+	})
+}
+
+func TestTUNAmbiguousOpenDoesNotPromoteDirect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, _, _ := newTUNTestClient(t, "127.0.0.1:443")
+		c.cfg.Groups = map[string]Group{"auto": {Type: "fallback", Members: []string{"slow", "direct"}}}
+		f := newTUNForwarder(c)
+		c.tunForwarder = f
+		f.dial = func(context.Context, Remote, string, string, int) (PacketSession, error) {
+			// No BeforeOpenError: the peer may already have accepted the IP Open.
+			return nil, context.DeadlineExceeded
+		}
+		packet := tunTestPacket(t, "192.0.2.1", 1234)
+		if !f.enqueue(packet, tunTestBinding(c, "slow", packet)) {
+			t.Fatal("first packet rejected")
+		}
+		synctest.Wait()
+		if selected, err := c.choose("auto"); err != nil || selected != "slow" {
+			t.Fatalf("ambiguous IP Open changed retransmission route to %q, %v", selected, err)
+		}
+	})
+}
+
+func TestTUNStaleQueuedPacketDoesNotDialReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, old, _ := newTUNTestClient(t, "127.0.0.1:443")
+		f := newTUNForwarder(c)
+		c.tunForwarder = f
+		var attempts atomic.Int32
+		f.dial = func(context.Context, Remote, string, string, int) (PacketSession, error) {
+			attempts.Add(1)
+			return nil, &BeforeOpenError{Err: net.ErrClosed}
+		}
+		packet := tunTestPacket(t, "198.51.100.1", 1234)
+		binding := tunTestBinding(c, "fast", packet)
+		binding.session = old
+		// Model readTunnel retiring the session before the worker dequeues.
+		delete(c.sessions, "fast")
+		c.removeFlow(binding)
+		_ = old.Close()
+		if !f.enqueue(packet, binding) {
+			t.Fatal("queued packet rejected")
+		}
+		synctest.Wait()
+		if attempts.Load() != 0 || c.dropped.Load() != 1 {
+			t.Fatalf("stale packet triggered %d dials, dropped=%d", attempts.Load(), c.dropped.Load())
 		}
 	})
 }

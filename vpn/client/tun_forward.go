@@ -154,7 +154,24 @@ func (w *tunOutboundWorker) run() {
 				w.discard(packet, true)
 				continue
 			}
-			s, err := w.session()
+			// A packet queued for a retired generation cannot initiate a
+			// replacement Open or displace pending traffic for a new flow.
+			c := f.client
+			c.tunMu.Lock()
+			s := c.sessions[w.name]
+			stale := packet.binding.session != nil && packet.binding.session != s
+			if stale {
+				c.removeFlow(packet.binding)
+			}
+			c.tunMu.Unlock()
+			if stale {
+				w.discard(packet, false)
+				continue
+			}
+			var err error
+			if s == nil {
+				s, err = w.dial()
+			}
 			if err != nil {
 				w.discard(packet, true)
 				// A failed Open is never replayed. Discard the packets that were
@@ -168,16 +185,10 @@ func (w *tunOutboundWorker) run() {
 	}
 }
 
-// session runs only in its outbound's worker. It never holds tunMu during a
-// dial, and a late result cannot publish after cancellation or shutdown.
-func (w *tunOutboundWorker) session() (PacketSession, error) {
+// Only this worker dials its outbound. No lock spans setup, and a late
+// result cannot publish after cancellation or shutdown.
+func (w *tunOutboundWorker) dial() (PacketSession, error) {
 	f, c := w.forwarder, w.forwarder.client
-	c.tunMu.Lock()
-	s := c.sessions[w.name]
-	c.tunMu.Unlock()
-	if s != nil {
-		return s, nil
-	}
 	if w.name == "direct" {
 		return nil, errors.New("no active direct_device")
 	}
@@ -207,7 +218,10 @@ func (w *tunOutboundWorker) session() (PacketSession, error) {
 		if s != nil {
 			_ = s.Close()
 		}
-		if f.ctx.Err() == nil {
+		// Only a failure known to precede Open permits another member.
+		// A lost Reply must not promote DIRECT for a retransmission.
+		var unavailable *BeforeOpenError
+		if f.ctx.Err() == nil && errors.As(err, &unavailable) {
 			c.recordHealth(w.name, err, 0)
 		}
 		return nil, err
@@ -265,12 +279,6 @@ func (w *tunOutboundWorker) forward(packet queuedTUNPacket, s PacketSession) {
 	if c.flows[binding.key] != binding || c.sessions[w.name] != s || f.ctx.Err() != nil {
 		c.tunMu.Unlock()
 		w.discard(packet, true)
-		return
-	}
-	if binding.session != nil && binding.session != s {
-		c.removeFlow(binding)
-		c.tunMu.Unlock()
-		w.discard(packet, false)
 		return
 	}
 	if binding.session == nil {
@@ -336,6 +344,7 @@ func (c *Client) stopTUN() {
 	if f != nil {
 		f.mu.Lock()
 		f.stopped = true
+		clear(f.workers)
 		f.cancel()
 		f.mu.Unlock()
 	}
