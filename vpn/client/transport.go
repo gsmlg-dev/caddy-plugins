@@ -15,10 +15,14 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gsmlg-dev/caddy-plugins/vpn/device"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/hooks"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/mdns"
 	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
@@ -28,17 +32,23 @@ import (
 // Remote is one authenticated VPN endpoint. Address controls dialing;
 // ServerName controls both certificate verification and virtual-host routing.
 type Remote struct {
-	Address       string     `json:"address"`
-	ServerName    string     `json:"server_name"`
-	Token         string     `json:"token,omitempty"`
-	TokenEnv      string     `json:"token_env,omitempty"`
-	CAFile        string     `json:"ca_file,omitempty"`
-	AllowPingFrom netip.Addr `json:"allow_ping_from,omitzero"`
-	Protocols     []string   `json:"protocols,omitempty"`
-	DialTimeoutMS int        `json:"dial_timeout_ms,omitempty"`
+	MDNS          *mdns.Config `json:"mdns,omitempty"`
+	OnConnect     string       `json:"on_connect,omitempty"`
+	OnDisconnect  string       `json:"on_disconnect,omitempty"`
+	Address       string       `json:"address"`
+	ServerName    string       `json:"server_name"`
+	Token         string       `json:"token,omitempty"`
+	TokenEnv      string       `json:"token_env,omitempty"`
+	CAFile        string       `json:"ca_file,omitempty"`
+	AllowPingFrom netip.Addr   `json:"allow_ping_from,omitzero"`
+	Protocols     []string     `json:"protocols,omitempty"`
+	DialTimeoutMS int          `json:"dial_timeout_ms,omitempty"`
 }
 
 func (r Remote) prepare() (Remote, *tls.Config, error) {
+	if err := hooks.Validate(r.OnConnect, r.OnDisconnect); err != nil {
+		return r, nil, err
+	}
 	if _, _, err := net.SplitHostPort(r.Address); err != nil {
 		return r, nil, fmt.Errorf("address must be host:port: %w", err)
 	}
@@ -200,6 +210,14 @@ func isCertificateError(err error) bool {
 // DialPacket opens an IP or UDP association. A separate connection per
 // association isolates cancellation and receive queues; pooling is optional.
 func DialPacket(ctx context.Context, remote Remote, mode, target string, mtu int) (PacketSession, error) {
+	session, err := dialPacket(ctx, remote, mode, target, mtu, nil)
+	if err != nil {
+		return nil, err
+	}
+	return session, nil
+}
+
+func dialPacket(ctx context.Context, remote Remote, mode, target string, mtu int, offer *mdns.Config) (*packetSession, error) {
 	if mode != "ip" && mode != "udp" {
 		return nil, errors.New("packet mode must be ip or udp")
 	}
@@ -207,6 +225,12 @@ func DialPacket(ctx context.Context, remote Remote, mode, target string, mtu int
 		mtu = 1280
 	}
 	o := protocol.Open{Version: protocol.Version, Mode: mode, Target: target, MTU: mtu}
+	if mode == "ip" {
+		o.Capabilities = append(o.Capabilities, protocol.DHCPOptionsCapability)
+	}
+	if offer != nil {
+		o.Capabilities = append(o.Capabilities, offer.Offer())
+	}
 	if err := o.Validate(); err != nil {
 		return nil, err
 	}
@@ -228,6 +252,10 @@ func DialPacket(ctx context.Context, remote Remote, mode, target string, mtu int
 		}
 	}()
 	if c.protocol == "quic" {
+		// ReadControl can be waiting on DHCP long after the dial completed.
+		// Cancellation must also unblock this initial exchange.
+		stop := context.AfterFunc(life, func() { _ = c.close() })
+		defer stop()
 		str, err := c.q.OpenStreamSync(ctx)
 		if err != nil {
 			return nil, err
@@ -244,8 +272,6 @@ func DialPacket(ctx context.Context, remote Remote, mode, target string, mtu int
 			return nil, err
 		}
 		_ = str.SetDeadline(time.Time{})
-		go func() { _, e := io.Copy(io.Discard, str); s.fail(e) }()
-		go s.readDatagrams(c.q.ReceiveDatagram)
 	} else {
 		stream, reply, err := openHTTP(life, c, r, o)
 		if err != nil {
@@ -261,9 +287,22 @@ func DialPacket(ctx context.Context, remote Remote, mode, target string, mtu int
 				return nil, err
 			}
 		}
+	}
+	s.selection, err = mdns.Selected(offer, s.info.Capabilities)
+	if err != nil {
+		return nil, err
+	}
+	if c.protocol == "quic" {
+		if s.selection == "" {
+			go func() { _, err := io.Copy(io.Discard, s.stream); s.fail(err) }()
+		} else {
+			go s.readCapsules()
+		}
+		go s.readDatagrams(c.q.ReceiveDatagram)
+	} else {
 		go s.readCapsules()
 		if c.protocol == "h3" {
-			go s.readDatagrams(stream.h3.ReceiveDatagram)
+			go s.readDatagrams(s.stream.(*httpStream).h3.ReceiveDatagram)
 		}
 	}
 	go func() { <-life.Done(); _ = s.Close() }()
@@ -272,19 +311,62 @@ func DialPacket(ctx context.Context, remote Remote, mode, target string, mtu int
 }
 
 type packetSession struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	conn    *connection
-	stream  io.ReadWriteCloser
-	info    protocol.Reply
-	mode    string
-	packets chan []byte
-	writeMu sync.Mutex
-	errMu   sync.Mutex
-	err     error
-	once    sync.Once
+	selection string
+	reflector atomic.Pointer[mdns.Session]
+	ctx       context.Context
+	cancel    context.CancelFunc
+	conn      *connection
+	stream    io.ReadWriteCloser
+	info      protocol.Reply
+	mode      string
+	packets   chan []byte
+	writeMu   sync.Mutex
+	errMu     sync.Mutex
+	err       error
+	once      sync.Once
 }
 
+func (s *packetSession) startDiscovery(cfg *mdns.Config) error {
+	if s.selection == "" {
+		return nil
+	}
+	session, err := mdns.Open(cfg, s.selection)
+	if err != nil {
+		return fmt.Errorf("opening mDNS reflector: %w", err)
+	}
+	s.reflector.Store(session)
+	if err = s.ctx.Err(); err != nil {
+		_ = session.Close()
+		return err
+	}
+	go func() {
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case frame, ok := <-session.Outgoing():
+				if !ok {
+					return
+				}
+				s.writeMu.Lock()
+				err := protocol.WriteCapsule(s.stream, protocol.CapsuleMDNS, frame)
+				s.writeMu.Unlock()
+				if err != nil {
+					s.fail(err)
+					return
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+func (s *packetSession) remoteAddr() string {
+	if s.conn.q != nil {
+		return s.conn.q.RemoteAddr().String()
+	}
+	return s.conn.tcp.RemoteAddr().String()
+}
 func (s *packetSession) Info() protocol.Reply { return s.info }
 func (s *packetSession) Protocol() string {
 	if s.conn.protocol == "h2" {
@@ -356,6 +438,9 @@ func (s *packetSession) Close() error {
 	s.once.Do(func() {
 		s.cancel()
 		_ = s.conn.close()
+		if session := s.reflector.Load(); session != nil {
+			_ = session.Close()
+		}
 		if s.stream != nil {
 			_ = s.stream.Close()
 		}
@@ -398,6 +483,10 @@ func (s *packetSession) readCapsules() {
 			return
 		}
 		switch cap.Type {
+		case protocol.CapsuleMDNS:
+			if session := s.reflector.Load(); session != nil {
+				session.Receive(cap.Data)
+			}
 		case protocol.CapsuleDatagram:
 			if s.conn.protocol == "h2" {
 				s.deliver(cap.Data)
@@ -558,6 +647,15 @@ func requestFor(ctx context.Context, r Remote, o protocol.Open) (*http.Request, 
 	req = req.WithContext(ctx)
 	req.Header.Set("Authorization", "Bearer "+r.Token)
 	req.Header.Set("X-VPN-Version", "1")
+	if o.Mode == "ip" {
+		for _, c := range o.Capabilities {
+			if c == protocol.DHCPOptionsCapability {
+				req.Header.Set(protocol.DHCPOptionsHeader, "1")
+			} else if strings.HasPrefix(c, mdns.CapabilityPrefix) {
+				req.Header.Set("X-VPN-MDNS", c)
+			}
+		}
+	}
 	req.Header.Set("X-VPN-MTU", strconv.Itoa(o.MTU))
 	if o.Mode != "tcp" {
 		req.Header.Set("Capsule-Protocol", "?1")
@@ -618,6 +716,9 @@ func openHTTP(ctx context.Context, c *connection, r Remote, o protocol.Open) (*h
 		return nil, protocol.Reply{}, err
 	}
 	s.reader = resp.Body
+	if resp.StatusCode != http.StatusOK && resp.Header.Get("X-VPN-Error") == "lease_unavailable" {
+		return nil, protocol.Reply{}, &protocol.RemoteError{Code: "lease_unavailable", Message: "DHCPv4 lease unavailable"}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, protocol.Reply{}, &protocol.RemoteError{Code: "http_" + strconv.Itoa(resp.StatusCode), Message: resp.Status}
 	}

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gsmlg-dev/caddy-plugins/vpn/device"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/hooks"
 	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
 	"github.com/gsmlg-dev/caddy-plugins/vpn/rules"
 )
@@ -59,6 +60,10 @@ type domainEntry struct {
 	overflowUntil time.Time // Untracked names still prevent a unique match.
 }
 type Client struct {
+	primary        string
+	applied        device.Config
+	hooks          *hooks.Dispatcher
+	connectMu      sync.Mutex
 	cfg            Config
 	engine         *rules.Engine
 	BackendFactory BackendFactory
@@ -100,8 +105,19 @@ func New(input Config) (*Client, error) {
 		return nil, errors.New("default_outbound is required")
 	}
 	for name, r := range cfg.Outbounds {
+		if cfg.TUN == nil && (r.OnConnect != "" || r.OnDisconnect != "") {
+			return nil, fmt.Errorf("outbound %s session hooks require a tun", name)
+		}
 		if name == "" || special(name) {
 			return nil, fmt.Errorf("reserved outbound name %q", name)
+		}
+		if r.MDNS != nil {
+			if cfg.TUN == nil || cfg.TUN.Name == "" {
+				return nil, fmt.Errorf("outbound %s mdns requires a named tun", name)
+			}
+			if err := r.MDNS.Validate(cfg.TUN.Name); err != nil {
+				return nil, fmt.Errorf("outbound %s: %w", name, err)
+			}
 		}
 		prepared, _, err := r.prepare()
 		if err != nil {
@@ -216,7 +232,7 @@ func New(input Config) (*Client, error) {
 			return nil, err
 		}
 	}
-	return &Client{cfg: cfg, engine: engine, BackendFactory: device.Open, health: map[string]health{}, domains: map[netip.Addr]domainEntry{}, sessions: map[string]PacketSession{}, flows: map[flowKey]*flowBinding{}, reverse: map[reverseKey]*flowBinding{}}, nil
+	return &Client{hooks: hooks.New(), cfg: cfg, engine: engine, BackendFactory: device.Open, health: map[string]health{}, domains: map[netip.Addr]domainEntry{}, sessions: map[string]PacketSession{}, flows: map[flowKey]*flowBinding{}, reverse: map[reverseKey]*flowBinding{}}, nil
 }
 func special(s string) bool { return strings.EqualFold(s, "direct") || strings.EqualFold(s, "reject") }
 func validateLoopback(addr string) error {
@@ -352,17 +368,21 @@ func (c *Client) Close() error {
 	for _, r := range resources {
 		_ = r.Close()
 	}
+	c.connectMu.Lock()
+	c.tunMu.Lock()
+	for _, s := range c.sessions {
+		endTunnel(s, "local_close")
+		_ = s.Close()
+	}
+	c.tunMu.Unlock()
+	c.connectMu.Unlock()
 	if c.device != nil {
 		_ = c.device.Close()
 	}
 	if c.direct != nil {
 		_ = c.direct.Close()
 	}
-	c.tunMu.Lock()
-	for _, s := range c.sessions {
-		_ = s.Close()
-	}
-	c.tunMu.Unlock()
+	c.hooks.Close()
 	if c.undoRoutes != nil {
 		c.undoRoutes()
 	}

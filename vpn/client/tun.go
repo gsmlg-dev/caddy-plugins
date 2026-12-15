@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/gsmlg-dev/caddy-plugins/vpn/device"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/hooks"
 	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
 	"github.com/gsmlg-dev/caddy-plugins/vpn/rules"
 )
@@ -35,6 +37,70 @@ func keyFor(p protocol.IPPacket) flowKey {
 	return flowKey{p.SrcIP, p.DstIP, p.SrcPort, p.DstPort, p.Protocol}
 }
 
+// Only sessions attached to the running TUN can emit local events.
+type tunSession struct {
+	*packetSession
+	events *hooks.Session
+}
+
+func endTunnel(s PacketSession, reason string) {
+	if ts, ok := s.(*tunSession); ok {
+		ts.events.End(reason)
+	}
+}
+
+func (c *Client) recordTunnelDial(name string, err error) {
+	// A timeout after Open might be a pending DHCP decision. Only a
+	// transport failure before authentication is eligible for failover.
+	var unavailable *BeforeOpenError
+	if err == nil || errors.As(err, &unavailable) {
+		c.recordHealth(name, err, 0)
+	}
+}
+
+func (c *Client) dialTunnel(name string) (*tunSession, error) {
+	r := c.cfg.Outbounds[name]
+	events, err := c.hooks.Reserve(name, r.OnConnect, r.OnDisconnect)
+	if err != nil {
+		return nil, err
+	}
+	session, err := dialPacket(c.ctx, r, "ip", "", c.cfg.TUN.MTU, r.MDNS)
+	c.recordTunnelDial(name, err)
+	if err != nil {
+		events.End("local_close")
+		return nil, err
+	}
+	return &tunSession{packetSession: session, events: events}, nil
+}
+
+func (c *Client) readyTunnel(name string, s *tunSession) error {
+	p := s.packetSession
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	if len(p.info.Addresses) == 0 {
+		return errors.New("IP server assigned no addresses")
+	}
+	if s.events != nil && p.info.SessionID == "" {
+		return errors.New("missing IP session ID")
+	}
+	previous := c.applied
+	if err := c.replacePrimary(name, s); err != nil {
+		return err
+	}
+	if err := p.startDiscovery(c.cfg.Outbounds[name].MDNS); err != nil {
+		return c.rollbackPrimary(previous, err)
+	}
+	if err := p.ctx.Err(); err != nil {
+		return c.rollbackPrimary(previous, err)
+	}
+	if s.events != nil {
+		ip, _ := netip.ParsePrefix(p.info.Addresses[0])
+		s.events.Ready(hooks.Info{Role: "client", SessionID: p.info.SessionID, Interface: device.InterfaceName(c.device, c.cfg.TUN.Name), Outbound: name, ClientIP: ip.Addr().String(), RemoteAddr: p.remoteAddr(), Protocol: p.conn.protocol})
+	}
+	return nil
+}
+
 func (c *Client) startTUN() error {
 	name, err := c.choose(c.cfg.DefaultOutbound)
 	if err != nil {
@@ -43,8 +109,7 @@ func (c *Client) startTUN() error {
 	if special(name) {
 		return errors.New("TUN primary group must currently select a VPN endpoint")
 	}
-	s, err := DialPacket(c.ctx, c.cfg.Outbounds[name], "ip", "", c.cfg.TUN.MTU)
-	c.recordHealth(name, err, 0)
+	s, err := c.dialTunnel(name)
 	for attempts := 1; err != nil && attempts < len(c.cfg.Outbounds); attempts++ {
 		var unavailable *BeforeOpenError
 		group, ok := c.cfg.Groups[c.cfg.DefaultOutbound]
@@ -56,31 +121,17 @@ func (c *Client) startTUN() error {
 			break
 		}
 		name = next
-		s, err = DialPacket(c.ctx, c.cfg.Outbounds[name], "ip", "", c.cfg.TUN.MTU)
-		c.recordHealth(name, err, 0)
+		s, err = c.dialTunnel(name)
 	}
 	if err != nil {
 		return fmt.Errorf("open primary IP tunnel: %w", err)
 	}
 	c.sessions[name] = s
-	cfg := *c.cfg.TUN
-	info := s.Info()
-	if cfg.MTU == 0 || cfg.MTU > info.MTU {
-		cfg.MTU = info.MTU
+	cfg, err := effectiveTUN(*c.cfg.TUN, s.Info(), c.cfg.Outbounds[name].Address)
+	if err != nil {
+		return err
 	}
-	if len(cfg.Addresses) == 0 {
-		cfg.Addresses = append([]string(nil), info.Addresses...)
-	}
-	if len(cfg.Routes) == 0 {
-		cfg.Routes = append([]string(nil), info.Routes...)
-	}
-	if len(cfg.DNS) == 0 {
-		cfg.DNS = append([]string(nil), info.DNS...)
-	}
-	if len(cfg.Addresses) == 0 {
-		return errors.New("IP server assigned no addresses")
-	}
-	cfg.Routes = splitDefaults(cfg.Routes)
+	c.primary, c.applied = name, cfg
 	if c.cfg.DirectDevice != nil {
 		c.direct, err = c.BackendFactory(c.ctx, *c.cfg.DirectDevice)
 		if err != nil {
@@ -89,6 +140,9 @@ func (c *Client) startTUN() error {
 	}
 	c.device, err = c.BackendFactory(c.ctx, cfg)
 	if err != nil {
+		return err
+	}
+	if err = c.readyTunnel(name, s); err != nil {
 		return err
 	}
 	if c.direct != nil {
@@ -117,19 +171,37 @@ func splitDefaults(routes []string) []string {
 
 func (c *Client) session(name string) (PacketSession, error) {
 	c.tunMu.Lock()
-	defer c.tunMu.Unlock()
-	if s := c.sessions[name]; s != nil {
-		return s, nil
+	current := c.sessions[name]
+	c.tunMu.Unlock()
+	if current != nil {
+		return current, nil
+	}
+	c.connectMu.Lock()
+	defer c.connectMu.Unlock()
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.tunMu.Lock()
+	current = c.sessions[name]
+	c.tunMu.Unlock()
+	if current != nil {
+		return current, nil
 	}
 	if name == "direct" {
 		return nil, errors.New("no active direct_device")
 	}
-	s, err := DialPacket(c.ctx, c.cfg.Outbounds[name], "ip", "", c.cfg.TUN.MTU)
-	c.recordHealth(name, err, 0)
+	s, err := c.dialTunnel(name)
 	if err != nil {
 		return nil, err
 	}
+	if err = c.readyTunnel(name, s); err != nil {
+		endTunnel(s, "local_close")
+		_ = s.Close()
+		return nil, err
+	}
+	c.tunMu.Lock()
 	c.sessions[name] = s
+	c.tunMu.Unlock()
 	go c.readTunnel(name, s)
 	return s, nil
 }
@@ -173,7 +245,9 @@ func (c *Client) routePackets() {
 			source := p.SrcIP
 			if name != "direct" {
 				source, err = assignedSource(s.Info().Addresses, p.SrcIP)
-				if err != nil {
+				// A packet read before a lease change can trigger this reconnect.
+				// Never pin its retired local address into the new reverse map.
+				if err != nil || (name == c.primary && p.SrcIP.Is4() && source != p.SrcIP && slices.Contains(s.Info().Capabilities, "dhcpv4")) {
 					c.dropped.Add(1)
 					continue
 				}
@@ -185,7 +259,7 @@ func (c *Client) routePackets() {
 				c.expireFlows(now)
 			}
 			old := c.reverse[binding.reverse]
-			if len(c.flows) >= 8192 || (old != nil && old.key != key) {
+			if c.sessions[name] != s || len(c.flows) >= 8192 || (old != nil && old.key != key) {
 				c.tunMu.Unlock()
 				c.dropped.Add(1)
 				continue
@@ -231,11 +305,16 @@ func (c *Client) readTunnel(name string, s PacketSession) {
 	for {
 		packet, err := s.ReadPacket(c.ctx)
 		if err != nil {
-			if c.ctx.Err() == nil && name != "direct" {
+			if c.ctx.Err() == nil && name != "direct" && !slices.Contains(s.Info().Capabilities, "dhcpv4") {
 				c.recordHealth(name, err, 0)
 			}
 			c.tunMu.Lock()
 			if c.sessions[name] == s {
+				reason := hooks.Reason(err)
+				if c.ctx.Err() != nil {
+					reason = "local_close"
+				}
+				endTunnel(s, reason)
 				delete(c.sessions, name)
 				for key, b := range c.flows {
 					if b.session == s {
@@ -246,6 +325,9 @@ func (c *Client) readTunnel(name string, s PacketSession) {
 			}
 			c.tunMu.Unlock()
 			_ = s.Close()
+			if c.ctx.Err() == nil && name == c.primary && slices.Contains(s.Info().Capabilities, "dhcpv4") {
+				go c.reconnectPrimary(name)
+			}
 			if name == "direct" && c.ctx.Err() == nil {
 				c.fail(err)
 			}
@@ -284,6 +366,9 @@ func (c *Client) readTunnel(name string, s PacketSession) {
 				c.dropped.Add(1)
 				continue
 			}
+		}
+		if session, ok := s.(*tunSession); ok {
+			session.events.Activity()
 		}
 		c.observeDNSPacket(packet)
 		if err = c.device.WritePacket(c.ctx, packet); err != nil {
