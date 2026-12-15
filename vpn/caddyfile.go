@@ -171,6 +171,32 @@ func parseIdentity(d *caddyfile.Dispenser) (server.Identity, error) {
 	level := d.Nesting()
 	for d.NextBlock(level) {
 		switch d.Val() {
+		case "dhcp":
+			if identity.DHCP != nil {
+				return identity, d.Err("duplicate dhcp block")
+			}
+			var err error
+			identity.DHCP, err = parseDHCP(d)
+			if err != nil {
+				return identity, err
+			}
+		case "mdns":
+			if identity.MDNS != nil {
+				return identity, d.Err("duplicate mdns block")
+			}
+			var err error
+			identity.MDNS, err = parseMDNS(d)
+			if err != nil {
+				return identity, err
+			}
+		case "on_connect":
+			if identity.OnConnect != "" || !d.AllArgs(&identity.OnConnect) || identity.OnConnect == "" {
+				return identity, d.ArgErr()
+			}
+		case "on_disconnect":
+			if identity.OnDisconnect != "" || !d.AllArgs(&identity.OnDisconnect) || identity.OnDisconnect == "" {
+				return identity, d.ArgErr()
+			}
 		case "token":
 			if !d.AllArgs(&identity.Token) {
 				return identity, d.ArgErr()

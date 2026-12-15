@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gsmlg-dev/caddy-plugins/vpn/dhcp"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/hooks"
 	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
 	"github.com/quic-go/quic-go"
 )
@@ -25,26 +27,35 @@ func (e *Engine) serveNative(conn *quic.Conn) {
 	s := &nativeSession{engine: e, conn: conn, associations: make(map[uint64]*association), nextID: 1}
 	go s.receiveDatagrams()
 	limit := make(chan struct{}, 256)
+	var acceptErr error
 acceptLoop:
 	for {
 		stream, err := conn.AcceptStream(conn.Context())
 		if err != nil {
+			acceptErr = err
 			break
 		}
 		select {
 		case limit <- struct{}{}:
 		case <-conn.Context().Done():
+			acceptErr = context.Cause(conn.Context())
 			stream.CancelRead(0)
 			break acceptLoop
 		}
 		s.workers.Add(1)
 		go func() { defer s.workers.Done(); defer func() { <-limit }(); s.handleStream(stream) }()
 	}
+	// AcceptStream may report a timeout before the connection context
+	// has been canceled. Preserve its terminal error for notifications.
 	s.mu.Lock()
+	pending := make([]*association, 0, len(s.associations))
 	for _, a := range s.associations {
-		_ = a.Close()
+		pending = append(pending, a)
 	}
 	s.mu.Unlock()
+	for _, a := range pending {
+		_ = a.end(hooks.Reason(acceptErr))
+	}
 	s.workers.Wait()
 }
 
@@ -110,10 +121,14 @@ func (s *nativeSession) handleStream(stream *quic.Stream) {
 	}
 	a, err := s.engine.openAssociation(s.conn.Context(), i, open, 1280)
 	if err != nil {
-		_ = protocol.WriteControl(stream, failure("association_denied"))
+		code := "association_denied"
+		if errors.Is(err, dhcp.ErrUnavailable) {
+			code = "lease_unavailable"
+		}
+		_ = protocol.WriteControl(stream, failure(code))
 		return
 	}
-	defer a.Close()
+	defer a.end("transport_error")
 	s.mu.Lock()
 	id := uint64(0)
 	if open.Mode == "udp" {
@@ -142,12 +157,32 @@ func (s *nativeSession) handleStream(stream *quic.Stream) {
 	if err = protocol.WriteControl(stream, a.reply); err != nil {
 		return
 	}
+	a.ready("quic", s.conn.RemoteAddr().String())
 	ctx, cancel := context.WithCancel(s.conn.Context())
 	defer cancel()
-	stop := context.AfterFunc(ctx, func() { _ = a.Close(); stream.CancelRead(0) })
+	stop := context.AfterFunc(ctx, func() { _ = a.end(hooks.Reason(context.Cause(ctx))); stream.CancelRead(0) })
 	defer stop()
+	waitDiscovery := a.sendDiscovery(ctx, cancel, func(typ uint64, p []byte) error { return protocol.WriteCapsule(stream, typ, p) })
 	readDone := make(chan struct{})
-	go func() { defer close(readDone); defer cancel(); var one [1]byte; _, _ = stream.Read(one[:]) }()
+	go func() {
+		defer close(readDone)
+		defer cancel()
+		if a.reflector != nil {
+			for {
+				capsule, err := protocol.ReadCapsule(stream)
+				if err != nil {
+					_ = a.end(hooks.Reason(err))
+					return
+				}
+				if capsule.Type == protocol.CapsuleMDNS {
+					a.reflector.Receive(capsule.Data)
+				}
+			}
+		}
+		var one [1]byte
+		_, err := stream.Read(one[:])
+		_ = a.end(hooks.Reason(err))
+	}()
 	for {
 		p, err := a.Read(ctx)
 		if err != nil {
@@ -171,6 +206,8 @@ func (s *nativeSession) handleStream(stream *quic.Stream) {
 	cancel()
 	stream.CancelRead(0)
 	<-readDone
+	_ = stream.SetWriteDeadline(time.Now())
+	waitDiscovery()
 }
 
 var _ io.ReadWriteCloser = (*quic.Stream)(nil)

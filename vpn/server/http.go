@@ -14,6 +14,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gsmlg-dev/caddy-plugins/vpn/dhcp"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/hooks"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/mdns"
 	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
@@ -100,6 +103,16 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	open := protocol.Open{Version: protocol.Version, Mode: mode, Target: target, Token: strings.TrimPrefix(auth, "Bearer ")}
+	if mode == "ip" {
+		for _, offer := range r.Header.Values("X-VPN-MDNS") {
+			if strings.HasPrefix(offer, mdns.CapabilityPrefix) {
+				open.Capabilities = append(open.Capabilities, offer)
+			}
+		}
+		if r.Header.Get(protocol.DHCPOptionsHeader) == "1" {
+			open.Capabilities = append(open.Capabilities, protocol.DHCPOptionsCapability)
+		}
+	}
 	if value := r.Header.Get("X-VPN-MTU"); value != "" {
 		n, er := strconv.Atoi(value)
 		if er != nil {
@@ -138,10 +151,26 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	a, err := e.openAssociation(r.Context(), i, open, maxMTU)
 	if err != nil {
+		if errors.Is(err, dhcp.ErrUnavailable) {
+			w.Header().Set("X-VPN-Error", "lease_unavailable")
+		}
 		http.Error(w, "association denied", http.StatusForbidden)
 		return
 	}
-	defer a.Close()
+	defer a.end("transport_error")
+	// A lease withdrawal or takeover must also interrupt flow-controlled
+	// writes while the transport itself remains alive.
+	watchDone := make(chan struct{})
+	watchStop := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-a.done:
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now())
+		case <-watchStop:
+		}
+	}()
+	defer func() { close(watchStop); <-watchDone }()
 	a.reply.ContextID = 0
 	encoded, err := protocol.EncodeConfig(a.reply)
 	if err != nil {
@@ -169,13 +198,15 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if hs == nil {
-		_ = http.NewResponseController(w).Flush()
+		if err = http.NewResponseController(w).Flush(); err != nil {
+			return
+		}
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	defer reader.Close()
 	stop := context.AfterFunc(ctx, func() {
-		_ = a.Close()
+		_ = a.end(hooks.Reason(context.Cause(ctx)))
 		_ = reader.Close()
 		if hs != nil {
 			hs.CancelRead(0)
@@ -193,6 +224,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	a.ready("h"+strconv.Itoa(r.ProtoMajor), r.RemoteAddr)
+	waitDiscovery := a.sendDiscovery(ctx, cancel, writeCapsule)
 	inboundDone := make(chan struct{})
 	go func() {
 		defer close(inboundDone)
@@ -201,9 +234,14 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for {
 			capsule, err := protocol.ReadCapsule(reader)
 			if err != nil {
+				_ = a.end(hooks.Reason(err))
 				return
 			}
 			switch capsule.Type {
+			case protocol.CapsuleMDNS:
+				if a.reflector != nil {
+					a.reflector.Receive(capsule.Data)
+				}
 			case protocol.CapsuleDatagram:
 				id, p, err := protocol.DecodeDatagram(capsule.Data)
 				if err == nil && id == 0 {
@@ -273,6 +311,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		hs.CancelRead(0)
 	}
 	<-inboundDone
+	waitDiscovery()
 }
 
 type flushWriter struct{ w http.ResponseWriter }

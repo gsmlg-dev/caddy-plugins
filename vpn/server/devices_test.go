@@ -25,9 +25,9 @@ func managedTestEngine(t *testing.T) *Engine {
 	return e
 }
 
-func openManagedAssociation(t *testing.T, e *Engine) *association {
+func openManagedAssociation(t *testing.T, e *Engine, capabilities ...string) *association {
 	t.Helper()
-	open := protocol.Open{Version: 1, Mode: "ip", Token: testConfig().Identities["alice"].Token, MTU: 1280}
+	open := protocol.Open{Version: 1, Mode: "ip", Token: testConfig().Identities["alice"].Token, MTU: 1280, Capabilities: capabilities}
 	i, err := e.authorize(open)
 	if err != nil {
 		t.Fatal(err)

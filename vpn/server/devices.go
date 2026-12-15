@@ -17,6 +17,8 @@ import (
 // serving clients. New and configuration validation never open devices.
 // Library users which omit this call retain association-owned devices.
 func (e *Engine) StartDevices() error {
+	e.deviceLifecycle.Lock()
+	defer e.deviceLifecycle.Unlock()
 	e.deviceMu.Lock()
 	defer e.deviceMu.Unlock()
 	select {
@@ -63,24 +65,20 @@ func (e *Engine) StartDevices() error {
 // StopDevices closes server-owned devices and wakes their current associations.
 // It is safe to repeat. StartDevices can open them again until Engine.Close.
 func (e *Engine) StopDevices() error {
+	e.deviceLifecycle.Lock()
+	defer e.deviceLifecycle.Unlock()
 	e.deviceMu.Lock()
-	defer e.deviceMu.Unlock()
-	if e.devicesManaged {
-		e.mu.Lock()
-		sessions := make([]*association, 0, len(e.ipSessions))
-		for _, a := range e.ipSessions {
-			sessions = append(sessions, a)
-		}
-		e.mu.Unlock()
-		for _, a := range sessions {
-			_ = a.Close()
-		}
+	devices, managed := e.devices, e.devicesManaged
+	e.devices = nil
+	e.deviceMu.Unlock()
+	if managed {
+		e.endSessions("shutdown")
 	}
+	e.stopLeases()
 	var failures []error
-	for _, d := range e.devices {
+	for _, d := range devices {
 		failures = append(failures, d.close())
 	}
-	e.devices = nil
 	return errors.Join(failures...)
 }
 
@@ -208,3 +206,5 @@ func (s *deviceSession) Close() error {
 	s.owner.mu.Unlock()
 	return nil
 }
+
+func (s *deviceSession) Name() string { return device.InterfaceName(s.owner.backend, "") }

@@ -15,12 +15,19 @@ import (
 	"time"
 
 	"github.com/gsmlg-dev/caddy-plugins/vpn/device"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/dhcp"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/hooks"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/mdns"
 	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
 )
 
 // Identity is an explicit capability grant. There is no anonymous/default
 // identity, implicit private-network access, or implicit unrestricted egress.
 type Identity struct {
+	MDNS         *mdns.Config  `json:"mdns,omitempty"`
+	DHCP         *dhcp.Config  `json:"dhcp,omitempty"`
+	OnConnect    string        `json:"on_connect,omitempty"`
+	OnDisconnect string        `json:"on_disconnect,omitempty"`
 	Token        string        `json:"token"`
 	Modes        []string      `json:"modes"`
 	AllowedCIDRs []string      `json:"allowed_cidrs"`
@@ -147,7 +154,21 @@ func compile(c Config) (*configuration, error) {
 			}
 			assigned[prefix.Addr()] = name
 		}
-		if i.modes["ip"] && len(i.sources) == 0 {
+		if !i.modes["ip"] && (p.OnConnect != "" || p.OnDisconnect != "") {
+			return nil, fmt.Errorf("identity %q session hooks require ip mode", name)
+		}
+		if p.MDNS != nil {
+			if !i.modes["ip"] || p.Device.Name == "" {
+				return nil, fmt.Errorf("identity %q mdns requires ip mode and a named device", name)
+			}
+			if err := p.MDNS.Validate(p.Device.Name); err != nil {
+				return nil, fmt.Errorf("identity %q: %w", name, err)
+			}
+		}
+		if err := hooks.Validate(p.OnConnect, p.OnDisconnect); err != nil {
+			return nil, fmt.Errorf("identity %q: %w", name, err)
+		}
+		if i.modes["ip"] && len(i.sources) == 0 && p.DHCP == nil {
 			return nil, fmt.Errorf("IP identity %q requires assigned addresses", name)
 		}
 		for _, raw := range p.Routes {
@@ -170,6 +191,9 @@ func compile(c Config) (*configuration, error) {
 			return nil, errors.New("invalid max_flows")
 		}
 		r.identities = append(r.identities, i)
+	}
+	if err := validateDHCP(r); err != nil {
+		return nil, err
 	}
 	return r, nil
 }

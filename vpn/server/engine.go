@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"reflect"
 	"strings"
 	"sync"
@@ -17,6 +19,9 @@ import (
 	"time"
 
 	"github.com/gsmlg-dev/caddy-plugins/vpn/device"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/dhcp"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/hooks"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/mdns"
 	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
@@ -25,29 +30,34 @@ import (
 type BackendFactory func(context.Context, string, device.Config) (device.PacketConn, error)
 
 type Engine struct {
+	leases         map[string]*binding
+	requestLease   func(context.Context, dhcp.Config, string, string) (*binding, error)
+	addReturnRoute func(context.Context, string, netip.Addr, bool) (func() error, error)
+	hooks          *hooks.Dispatcher
 	// Set BackendFactory before serving. The default opens a platform TUN.
-	BackendFactory BackendFactory
-	deviceMu       sync.RWMutex
-	devicesManaged bool
-	devices        map[string]*ownedDevice
-	Resolver       *net.Resolver
-	Dialer         net.Dialer
-	config         atomic.Pointer[configuration]
-	tls            atomic.Pointer[tls.Config]
-	enabled        atomic.Bool
-	mu             sync.Mutex
-	connections    map[*quic.Conn]struct{}
-	listeners      map[*quic.Listener]*quic.Transport
-	flows          map[string]int
-	ipActive       map[string]bool
-	ipSessions     map[string]*association
-	ipLocks        map[string]*sync.Mutex
-	closeOnce      sync.Once
-	closeErr       error
-	done           chan struct{}
-	requests       sync.WaitGroup
-	httpRequests   map[uint64]context.CancelFunc
-	nextRequest    uint64
+	BackendFactory  BackendFactory
+	deviceMu        sync.RWMutex
+	deviceLifecycle sync.Mutex
+	devicesManaged  bool
+	devices         map[string]*ownedDevice
+	Resolver        *net.Resolver
+	Dialer          net.Dialer
+	config          atomic.Pointer[configuration]
+	tls             atomic.Pointer[tls.Config]
+	enabled         atomic.Bool
+	mu              sync.Mutex
+	connections     map[*quic.Conn]struct{}
+	listeners       map[*quic.Listener]*quic.Transport
+	flows           map[string]int
+	ipActive        map[string]bool
+	ipSessions      map[string]*association
+	ipLocks         map[string]*sync.Mutex
+	closeOnce       sync.Once
+	closeErr        error
+	done            chan struct{}
+	requests        sync.WaitGroup
+	httpRequests    map[uint64]context.CancelFunc
+	nextRequest     uint64
 }
 
 func New(c Config, tlsConfig *tls.Config) (*Engine, error) {
@@ -58,13 +68,16 @@ func New(c Config, tlsConfig *tls.Config) (*Engine, error) {
 	if tlsConfig == nil {
 		return nil, errors.New("TLS configuration is required")
 	}
-	e := &Engine{Resolver: net.DefaultResolver, Dialer: net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}, connections: make(map[*quic.Conn]struct{}), listeners: make(map[*quic.Listener]*quic.Transport), flows: make(map[string]int), ipActive: make(map[string]bool), done: make(chan struct{})}
+	e := &Engine{hooks: hooks.New(), Resolver: net.DefaultResolver, Dialer: net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}, connections: make(map[*quic.Conn]struct{}), listeners: make(map[*quic.Listener]*quic.Transport), flows: make(map[string]int), ipActive: make(map[string]bool), done: make(chan struct{})}
 	e.BackendFactory = func(ctx context.Context, _ string, c device.Config) (device.PacketConn, error) {
 		return device.Open(ctx, c)
 	}
 	e.httpRequests = make(map[uint64]context.CancelFunc)
 	e.ipSessions = make(map[string]*association)
 	e.ipLocks = make(map[string]*sync.Mutex)
+	e.leases = make(map[string]*binding)
+	e.requestLease = requestLease
+	e.addReturnRoute = addReturnRoute
 	e.config.Store(cc)
 	e.tls.Store(tlsConfig.Clone())
 	e.enabled.Store(true)
@@ -81,13 +94,14 @@ func (e *Engine) Configure(c Config, tc *tls.Config) error {
 		return errors.New("TLS configuration required")
 	}
 	e.deviceMu.Lock()
-	defer e.deviceMu.Unlock()
 	if e.devices != nil && !reflect.DeepEqual(ipDeviceConfigs(e.config.Load()), ipDeviceConfigs(cc)) {
+		e.deviceMu.Unlock()
 		return errors.New("changing running VPN devices requires restarting the server")
 	}
 	previous := e.config.Load()
 	e.config.Store(cc)
 	e.tls.Store(tc.Clone())
+	e.deviceMu.Unlock()
 	if previous != nil && !reflect.DeepEqual(previous.config.Identities, c.Identities) {
 		e.Revoke()
 	}
@@ -193,6 +207,7 @@ func (e *Engine) Close() error {
 	e.closeOnce.Do(func() {
 		e.enabled.Store(false)
 		close(e.done)
+		e.endSessions("shutdown")
 		e.mu.Lock()
 		connections := make([]*quic.Conn, 0, len(e.connections))
 		for c := range e.connections {
@@ -217,15 +232,32 @@ func (e *Engine) Close() error {
 			_ = l.Close()
 			_ = t.Close()
 		}
-		e.closeErr = e.StopDevices()
 		e.requests.Wait()
+		e.closeErr = e.StopDevices()
+		e.hooks.Close()
 	})
 	return e.closeErr
 }
 
-// Revoke closes authenticated sessions after identity or policy changes while
-// retaining the listening sockets for clients that authenticate again.
+func (e *Engine) endSessions(reason string) {
+	e.mu.Lock()
+	sessions := make([]*association, 0, len(e.ipSessions))
+	for _, a := range e.ipSessions {
+		sessions = append(sessions, a)
+	}
+	e.mu.Unlock()
+	for _, a := range sessions {
+		_ = a.end(reason)
+	}
+}
+
+// Revoke ends sessions but retains the listeners for reauthentication.
 func (e *Engine) Revoke() {
+	if !e.enabled.Load() {
+		e.endSessions("shutdown")
+	} else {
+		e.endSessions("policy_revoked")
+	}
 	e.mu.Lock()
 	connections := make([]*quic.Conn, 0, len(e.connections))
 	for c := range e.connections {
@@ -242,6 +274,7 @@ func (e *Engine) Revoke() {
 	for _, cancel := range cancels {
 		cancel()
 	}
+	e.stopLeases()
 }
 func (e *Engine) requestContext(parent context.Context) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(parent)
@@ -268,22 +301,75 @@ func (e *Engine) requestContext(parent context.Context) (context.Context, func()
 }
 
 type association struct {
-	backend  device.PacketConn
-	reply    protocol.Reply
-	identity *identity
-	mode     string
-	release  func()
-	once     sync.Once
-	closed   atomic.Bool
+	reflector *mdns.Session
+	lease     *binding
+	done      chan struct{}
+	events    *hooks.Session
+	backend   device.PacketConn
+	reply     protocol.Reply
+	identity  *identity
+	mode      string
+	release   func()
+	once      sync.Once
+	closed    atomic.Bool
 }
 
-func (a *association) Close() error {
+func (a *association) ready(profile, remote string) {
+	if a.mode != "ip" || a.events == nil {
+		return
+	}
+	name := device.InterfaceName(a.backend, a.identity.config.Device.Name)
+	a.events.Ready(hooks.Info{Role: "server", SessionID: a.reply.SessionID, Interface: name, ClientID: a.identity.name, ClientIP: a.identity.sources[0].String(), RemoteAddr: remote, Protocol: profile})
+}
+
+func (a *association) Close() error { return a.end("local_close") }
+
+func (a *association) end(reason string) error {
 	var err error
-	a.once.Do(func() { a.closed.Store(true); err = a.backend.Close(); a.release() })
+	a.once.Do(func() {
+		a.closed.Store(true)
+		close(a.done)
+		a.events.End(reason)
+		err = a.backend.Close()
+		if a.reflector != nil {
+			err = errors.Join(err, a.reflector.Close())
+		}
+		a.release()
+	})
 	return err
 }
+
+// sendDiscovery runs only after the association reply and configuration
+// capsules have been written. Its writer is shared with HTTP packet capsules.
+func (a *association) sendDiscovery(ctx context.Context, cancel context.CancelFunc, write func(uint64, []byte) error) func() {
+	if a.reflector == nil {
+		return func() {}
+	}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-a.done:
+				return
+			case frame, ok := <-a.reflector.Outgoing():
+				if !ok || a.closed.Load() {
+					return
+				}
+				if err := write(protocol.CapsuleMDNS, frame); err != nil {
+					_ = a.end(hooks.Reason(err))
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return func() { <-stopped }
+}
 func (a *association) Write(ctx context.Context, p []byte) error {
-	if a.closed.Load() {
+	if a.closed.Load() || a.lease != nil && !a.lease.valid() {
 		return io.ErrClosedPipe
 	}
 	if a.mode == "ip" {
@@ -291,6 +377,7 @@ func (a *association) Write(ctx context.Context, p []byte) error {
 			return err
 		}
 	}
+	a.events.Activity()
 	return a.backend.WritePacket(ctx, p)
 }
 
@@ -299,6 +386,9 @@ func (a *association) Read(ctx context.Context) ([]byte, error) {
 		p, err := a.backend.ReadPacket(ctx)
 		if err != nil {
 			return nil, err
+		}
+		if a.closed.Load() || a.lease != nil && !a.lease.valid() {
+			return nil, io.ErrClosedPipe
 		}
 		if a.mode == "ip" {
 			if len(p) > a.reply.MTU {
@@ -367,11 +457,17 @@ func (e *Engine) authorize(open protocol.Open) (*identity, error) {
 }
 
 func (e *Engine) openAssociation(ctx context.Context, i *identity, open protocol.Open, maxMTU int) (*association, error) {
+	var lock *sync.Mutex
+	var events *hooks.Session
+	var lease *binding
+	var reflector *mdns.Session
+	var selection string
+	ok := false
 	// A credential identifies one IP device. A freshly authenticated connection
 	// can replace its stale transport without waiting for QUIC's idle timeout.
 	if open.Mode == "ip" {
 		e.mu.Lock()
-		lock := e.ipLocks[i.name]
+		lock = e.ipLocks[i.name]
 		if lock == nil {
 			lock = new(sync.Mutex)
 			e.ipLocks[i.name] = lock
@@ -379,27 +475,82 @@ func (e *Engine) openAssociation(ctx context.Context, i *identity, open protocol
 		e.mu.Unlock()
 		lock.Lock()
 		defer lock.Unlock()
-		// Do not let a policy reload or device shutdown split takeover and
-		// publication of a new session. Other identities can attach in parallel.
-		e.deviceMu.RLock()
-		defer e.deviceMu.RUnlock()
-		current, err := e.authorize(open)
-		if err != nil || current.name != i.name {
+		cc := e.config.Load()
+		current, err := cc.authenticate(open.Token)
+		if err != nil || !e.enabled.Load() || !current.modes["ip"] || current.name != i.name {
 			return nil, errors.New("IP authorization changed")
 		}
 		i = current
+		events, err = e.hooks.Reserve(i.name, i.config.OnConnect, i.config.OnDisconnect)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !ok {
+				events.End("local_close")
+			}
+		}()
+		var gateway *ownedDevice
+		if i.config.DHCP != nil {
+			e.deviceMu.RLock()
+			gateway = e.devices[i.name]
+			e.deviceMu.RUnlock()
+			if gateway == nil {
+				return nil, fmt.Errorf("%w: DHCP requires a running managed device", dhcp.ErrUnavailable)
+			}
+			acquireCtx, cancel := context.WithCancel(ctx)
+			stop := context.AfterFunc(gateway.ctx, cancel)
+			lease, err = e.leaseFor(acquireCtx, i, cc)
+			stop()
+			cancel()
+			if err != nil {
+				slog.Warn("VPN lease unavailable", "identity", i.name, "error", err)
+				return nil, fmt.Errorf("%w: %w", dhcp.ErrUnavailable, err)
+			}
+			defer func() {
+				if !ok && lease.owner == nil {
+					e.dropBinding(i.name, lease)
+				}
+			}()
+		}
+		selection, err = mdns.Negotiate(i.config.MDNS, open.Capabilities)
+		if err != nil {
+			return nil, err
+		}
+		if selection != "" {
+			reflector, err = mdns.Open(i.config.MDNS, selection)
+			if err != nil {
+				slog.Warn("opening VPN mDNS reflector", "identity", i.name, "error", err)
+				return nil, err
+			}
+			defer func() {
+				if !ok {
+					_ = reflector.Close()
+				}
+			}()
+		}
 		e.mu.Lock()
 		previous := e.ipSessions[i.name]
 		e.mu.Unlock()
 		if previous != nil {
-			_ = previous.Close()
+			_ = previous.end("replaced")
+		}
+		// Only publication and attachment take the device lock. Recheck
+		// authorization after any asynchronous network acquisition.
+		e.deviceMu.RLock()
+		defer e.deviceMu.RUnlock()
+		latest := e.config.Load()
+		if !e.enabled.Load() || ctx.Err() != nil || (latest != cc && !reflect.DeepEqual(cc.config.Identities, latest.config.Identities)) {
+			return nil, errors.New("IP authorization changed")
+		}
+		if lease != nil && (e.devices[i.name] != gateway || !lease.valid()) {
+			return nil, dhcp.ErrUnavailable
 		}
 	}
 	release, err := e.acquire(i, open.Mode)
 	if err != nil {
 		return nil, err
 	}
-	ok := false
 	defer func() {
 		if !ok {
 			release()
@@ -422,6 +573,12 @@ func (e *Engine) openAssociation(ctx context.Context, i *identity, open protocol
 		reply.Addresses = append([]string(nil), i.config.Addresses...)
 		reply.Routes = append([]string(nil), i.config.Routes...)
 		reply.DNS = append([]string(nil), i.config.DNS...)
+		if lease != nil {
+			i = lease.assign(i, &reply, open.Capabilities)
+		}
+		if selection != "" {
+			reply.Capabilities = append(reply.Capabilities, selection)
+		}
 		if e.devicesManaged {
 			if owned := e.devices[i.name]; owned != nil {
 				backend, err = owned.attach()
@@ -453,11 +610,8 @@ func (e *Engine) openAssociation(ctx context.Context, i *identity, open protocol
 		return nil, errors.New("backend returned no packet interface")
 	}
 	ok = true
-	a := &association{backend: backend, identity: i, mode: open.Mode, reply: reply, release: release}
+	a := &association{reflector: reflector, done: make(chan struct{}), lease: lease, events: events, backend: backend, identity: i, mode: open.Mode, reply: reply, release: release}
 	if open.Mode == "ip" {
-		e.mu.Lock()
-		e.ipSessions[i.name] = a
-		e.mu.Unlock()
 		a.release = func() {
 			e.mu.Lock()
 			if e.ipSessions[i.name] == a {
@@ -465,6 +619,15 @@ func (e *Engine) openAssociation(ctx context.Context, i *identity, open protocol
 			}
 			e.mu.Unlock()
 			release()
+		}
+		e.mu.Lock()
+		e.ipSessions[i.name] = a
+		if lease != nil {
+			lease.owner = a
+		}
+		e.mu.Unlock()
+		if lease != nil {
+			go e.watchLease(a, lock)
 		}
 	}
 	return a, nil
