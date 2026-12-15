@@ -29,8 +29,8 @@ const (
 )
 
 type proxyDialer interface {
-	DialContext(context.Context, string, string, string) (net.Conn, error)
-	DialUDP(context.Context, string, string) (PacketSession, error)
+	dialContextFrom(context.Context, string, string, string, netip.AddrPort) (net.Conn, error)
+	dialUDPFrom(context.Context, string, string, netip.AddrPort) (PacketSession, error)
 }
 
 func (c *Client) serveSOCKS(ctx context.Context, listener net.Listener) error {
@@ -122,7 +122,11 @@ func handleSOCKS(ctx context.Context, conn net.Conn, dialer proxyDialer) {
 			_ = writeSOCKSReply(conn, 8, "0.0.0.0:0")
 			return
 		}
-		upstream, err := dialer.DialContext(ctx, "tcp", target, "socks")
+		peer, err := netip.ParseAddrPort(conn.RemoteAddr().String())
+		if err != nil {
+			return
+		}
+		upstream, err := dialer.dialContextFrom(ctx, "tcp", target, "socks", peer)
 		if err != nil {
 			_ = writeSOCKSReply(conn, 5, "0.0.0.0:0")
 			return
@@ -325,10 +329,10 @@ func handleSOCKSUDP(ctx context.Context, control net.Conn, reader io.Reader, req
 			}
 		}
 	})
-	startFlow := func(flow *socksUDPFlow) {
+	startFlow := func(flow *socksUDPFlow, peer netip.AddrPort) {
 		workers.Go(func() {
 			defer closeFlow(flow)
-			session, err := dialer.DialUDP(flow.ctx, flow.target, "socks")
+			session, err := dialer.dialUDPFrom(flow.ctx, flow.target, "socks", peer)
 			if err != nil {
 				return
 			}
@@ -412,7 +416,7 @@ func handleSOCKSUDP(ctx context.Context, control net.Conn, reader io.Reader, req
 			flow = &socksUDPFlow{target: target, ctx: flowCtx, cancel: flowCancel, queue: make(chan []byte, 32)}
 			flow.last.Store(time.Now().UnixNano())
 			flows[target] = flow
-			startFlow(flow)
+			startFlow(flow, from.AddrPort())
 		}
 		flowMu.Unlock()
 		if flow != nil {
@@ -431,29 +435,21 @@ func serveHTTPProxy(ctx context.Context, listener net.Listener, dialer proxyDial
 	}
 	life, cancel := context.WithCancel(ctx)
 	defer cancel()
-	transport := &http.Transport{
-		Proxy: nil,
-		DialContext: func(ctx context.Context, network, target string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, target, "http")
-		},
-		// Each new HTTP request evaluates the current routing policy. Existing
-		// CONNECT streams, like other flows, remain pinned to their selected exit.
-		DisableKeepAlives:     true,
-		TLSHandshakeTimeout:   proxyHandshakeTimeout,
-		ResponseHeaderTimeout: 30 * time.Second,
-		ExpectContinueTimeout: time.Second,
-	}
-	defer transport.CloseIdleConnections()
 	server := &http.Server{
 		ReadHeaderTimeout: proxyHandshakeTimeout,
 		MaxHeaderBytes:    64 << 10,
 		BaseContext:       func(net.Listener) context.Context { return life },
 		Handler: http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-			if request.Method == http.MethodConnect {
-				handleHTTPConnect(life, writer, request, dialer)
+			peer, err := netip.ParseAddrPort(request.RemoteAddr)
+			if err != nil {
+				http.Error(writer, "invalid client address", http.StatusBadRequest)
 				return
 			}
-			handleHTTPForward(writer, request, transport)
+			if request.Method == http.MethodConnect {
+				handleHTTPConnect(life, writer, request, dialer, peer)
+				return
+			}
+			handleHTTPForward(writer, request, dialer, peer)
 		}),
 	}
 	stop := context.AfterFunc(life, func() { _ = server.Close() })
@@ -465,7 +461,7 @@ func serveHTTPProxy(ctx context.Context, listener net.Listener, dialer proxyDial
 	return err
 }
 
-func handleHTTPConnect(parent context.Context, writer http.ResponseWriter, request *http.Request, dialer proxyDialer) {
+func handleHTTPConnect(parent context.Context, writer http.ResponseWriter, request *http.Request, dialer proxyDialer, peer netip.AddrPort) {
 	if _, _, err := protocol.ParseTarget(request.Host); err != nil {
 		http.Error(writer, "invalid CONNECT target", http.StatusBadRequest)
 		return
@@ -480,7 +476,7 @@ func handleHTTPConnect(parent context.Context, writer http.ResponseWriter, reque
 	// Bind its lifetime to the proxy and explicit relay teardown instead.
 	flow, cancel := context.WithCancel(parent)
 	defer cancel()
-	upstream, err := dialer.DialContext(flow, "tcp", request.Host, "http")
+	upstream, err := dialer.dialContextFrom(flow, "tcp", request.Host, "http", peer)
 	if err != nil {
 		http.Error(writer, "connection rejected or unavailable", http.StatusBadGateway)
 		return
@@ -501,11 +497,24 @@ func handleHTTPConnect(parent context.Context, writer http.ResponseWriter, reque
 	proxyDuplex(flow, downstream, buffered.Reader, upstream)
 }
 
-func handleHTTPForward(writer http.ResponseWriter, request *http.Request, transport *http.Transport) {
+func handleHTTPForward(writer http.ResponseWriter, request *http.Request, dialer proxyDialer, peer netip.AddrPort) {
 	if request.URL.Host == "" || (request.URL.Scheme != "http" && request.URL.Scheme != "https") {
 		http.Error(writer, "absolute http(s) URL required", http.StatusBadRequest)
 		return
 	}
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(_ context.Context, network, target string) (net.Conn, error) {
+			return dialer.dialContextFrom(request.Context(), network, target, "http", peer)
+		},
+		// Each new HTTP request evaluates the current routing policy. Existing
+		// CONNECT streams, like other flows, remain pinned to their selected exit.
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   proxyHandshakeTimeout,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+	defer transport.CloseIdleConnections()
 	outgoing := request.Clone(request.Context())
 	outgoing.RequestURI = ""
 	outgoing.Host = outgoing.URL.Host

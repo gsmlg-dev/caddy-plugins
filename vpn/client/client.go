@@ -415,12 +415,12 @@ func (c *Client) choose(name string) (string, error) {
 	}
 	return selected, nil
 }
-func (c *Client) metadata(network, target, inbound string) (rules.Metadata, error) {
+func (c *Client) metadata(network, target, inbound string, peer netip.AddrPort) (rules.Metadata, error) {
 	host, port, err := protocol.ParseTarget(target)
 	if err != nil {
 		return rules.Metadata{}, err
 	}
-	m := rules.Metadata{Network: network, DstPort: port, Inbound: inbound}
+	m := rules.Metadata{Network: network, DstPort: port, Inbound: inbound, SrcIP: peer.Addr().Unmap(), SrcPort: peer.Port()}
 	if ip, e := netip.ParseAddr(host); e == nil {
 		m.DstIP = ip.Unmap()
 		m.Domain = c.domainFor(m.DstIP)
@@ -430,10 +430,13 @@ func (c *Client) metadata(network, target, inbound string) (rules.Metadata, erro
 	return m, nil
 }
 func (c *Client) DialContext(ctx context.Context, network, target, inbound string) (net.Conn, error) {
+	return c.dialContextFrom(ctx, network, target, inbound, netip.AddrPort{})
+}
+func (c *Client) dialContextFrom(ctx context.Context, network, target, inbound string, peer netip.AddrPort) (net.Conn, error) {
 	if network != "tcp" && network != "tcp4" && network != "tcp6" {
 		return nil, errors.New("DialContext supports TCP only")
 	}
-	m, err := c.metadata("tcp", target, inbound)
+	m, err := c.metadata("tcp", target, inbound, peer)
 	if err != nil {
 		return nil, err
 	}
@@ -461,7 +464,10 @@ func (c *Client) openTCPOutbound(ctx context.Context, name, target string) (net.
 	return DialTCP(ctx, c.cfg.Outbounds[name], target)
 }
 func (c *Client) DialUDP(ctx context.Context, target, inbound string) (PacketSession, error) {
-	m, err := c.metadata("udp", target, inbound)
+	return c.dialUDPFrom(ctx, target, inbound, netip.AddrPort{})
+}
+func (c *Client) dialUDPFrom(ctx context.Context, target, inbound string, peer netip.AddrPort) (PacketSession, error) {
+	m, err := c.metadata("udp", target, inbound, peer)
 	if err != nil {
 		return nil, err
 	}

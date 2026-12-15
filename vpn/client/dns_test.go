@@ -93,7 +93,7 @@ func TestDNSOutboundPolicy(t *testing.T) {
 			before := requests.Load()
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			response, err := c.exchangeDNS(ctx, "udp", raw)
+			response, err := c.exchangeDNS(ctx, "udp", raw, netip.AddrPort{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -134,7 +134,7 @@ func TestDNSTCPPolicyAndCancellation(t *testing.T) {
 	defer cancel()
 	done := make(chan []byte, 1)
 	go func() {
-		response, _ := c.exchangeDNS(ctx, "tcp", raw)
+		response, _ := c.exchangeDNS(ctx, "tcp", raw, netip.AddrPort{})
 		done <- response
 	}()
 	_ = listener.SetDeadline(time.Now().Add(2 * time.Second))

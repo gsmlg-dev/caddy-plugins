@@ -148,7 +148,7 @@ func (c *Client) startDNS() error {
 			case limit <- struct{}{}:
 				go func(query []byte, peer net.Addr) {
 					defer func() { <-limit }()
-					response, err := c.exchangeDNS(c.ctx, "udp", query)
+					response, err := c.exchangeDNS(c.ctx, "udp", query, peer.(*net.UDPAddr).AddrPort())
 					if err == nil {
 						_, _ = udp.WriteTo(response, peer)
 					}
@@ -184,7 +184,7 @@ func (c *Client) startDNS() error {
 						if _, err := io.ReadFull(conn, query); err != nil {
 							return
 						}
-						response, err := c.exchangeDNS(c.ctx, "tcp", query)
+						response, err := c.exchangeDNS(c.ctx, "tcp", query, conn.RemoteAddr().(*net.TCPAddr).AddrPort())
 						if err != nil {
 							return
 						}
@@ -203,14 +203,14 @@ func (c *Client) startDNS() error {
 	return nil
 }
 
-func (c *Client) exchangeDNS(parent context.Context, network string, raw []byte) ([]byte, error) {
+func (c *Client) exchangeDNS(parent context.Context, network string, raw []byte, peer netip.AddrPort) ([]byte, error) {
 	var query dnsmessage.Message
 	if err := query.Unpack(raw); err != nil || query.Header.Response || len(query.Questions) != 1 {
 		return nil, errors.New("invalid DNS question")
 	}
 	outbound := c.cfg.DNSOutbound
 	if outbound == "" {
-		meta, err := c.metadata(network, c.cfg.DNSUpstream, "dns")
+		meta, err := c.metadata(network, c.cfg.DNSUpstream, "dns", peer)
 		if err != nil {
 			return dnsFailure(query), nil
 		}
