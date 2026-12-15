@@ -8,7 +8,7 @@ use gsmlg_vpn_rules::{Metadata, Policy, normalize_outbound};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
@@ -229,6 +229,7 @@ pub struct Engine {
     pub config: Config,
     pub policy: Policy,
     remotes: BTreeMap<String, Connections>,
+    proxy_dns: OnceCell<String>,
     pub health: RwLock<BTreeMap<String, Health>>,
     pub dns_cache: RwLock<BTreeMap<IpAddr, DnsEntry>>,
 }
@@ -250,6 +251,7 @@ impl Engine {
             config,
             policy,
             remotes,
+            proxy_dns: OnceCell::new(),
             health: RwLock::new(BTreeMap::new()),
             dns_cache: RwLock::new(BTreeMap::new()),
         }))
@@ -382,6 +384,32 @@ impl Engine {
         }
         bail!("no available outbound: {}", errors.join("; "))
     }
+    // With physical egress binding, platform::resolve needs a numeric resolver.
+    // A proxy can bootstrap it lazily. TUN endpoints must already be pinned
+    // before route installation and must never re-enter the system resolver.
+    async fn direct_target<'a>(&'a self, target: &'a str) -> Result<(&'a str, &'a str)> {
+        let dns = self.config.dns_upstream.as_str();
+        if self.config.tun.is_some()
+            || self.config.egress_interface.is_empty()
+            || target.parse::<SocketAddr>().is_ok()
+            || dns.parse::<SocketAddr>().is_ok()
+        {
+            return Ok((target, dns));
+        }
+        let address = self
+            .proxy_dns
+            .get_or_try_init(|| async {
+                tokio::net::lookup_host(dns)
+                    .await?
+                    .next()
+                    .map(|address| address.to_string())
+                    .context("DNS upstream resolved to no addresses")
+            })
+            .await?;
+        // A local DNS request targets the resolver itself.
+        Ok((if target == dns { address } else { target }, address))
+    }
+
     pub async fn tcp(&self, meta: &Metadata, target: &str) -> Result<Stream> {
         let decision = self.policy.decide(meta);
         self.tcp_via(&decision.outbound, target).await
@@ -393,14 +421,10 @@ impl Engine {
                 .await
                 .context("VPN TCP open timeout")?
         } else {
-            let socket = tokio::time::timeout(
-                Duration::from_secs(15),
-                crate::platform::tcp_connect(
-                    target,
-                    &self.config.dns_upstream,
-                    &self.config.egress_interface,
-                ),
-            )
+            let socket = tokio::time::timeout(Duration::from_secs(15), async {
+                let (target, dns) = self.direct_target(target).await?;
+                crate::platform::tcp_connect(target, dns, &self.config.egress_interface).await
+            })
             .await??;
             socket.set_nodelay(true)?;
             Ok(Box::new(socket))
@@ -417,15 +441,12 @@ impl Engine {
                 .await
                 .context("VPN UDP open timeout")?;
         }
-        let dest = crate::platform::resolve(
-            target,
-            &self.config.dns_upstream,
-            &self.config.egress_interface,
-        )
-        .await?
-        .into_iter()
-        .next()
-        .context("target DNS returned no addresses")?;
+        let (target, dns) = self.direct_target(target).await?;
+        let dest = crate::platform::resolve(target, dns, &self.config.egress_interface)
+            .await?
+            .into_iter()
+            .next()
+            .context("target DNS returned no addresses")?;
         let socket = crate::platform::udp_socket(dest, &self.config.egress_interface).await?;
         let (tx, mut outgoing) = mpsc::channel::<Bytes>(256);
         let (incoming, rx) = mpsc::channel(256);
