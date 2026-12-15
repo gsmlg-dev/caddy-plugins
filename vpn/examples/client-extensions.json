@@ -1,0 +1,23 @@
+{
+  "outbounds": {
+    "gateway": {
+      "address": "vpn.example.com:443",
+      "server_name": "vpn.example.com",
+      "token_env": "CADDY_VPN_TOKEN",
+      "protocols": ["quic", "h3", "h2"],
+      "on_connect": "/etc/vpn/connected.sh",
+      "on_disconnect": "/etc/vpn/disconnected.sh",
+      "mdns": {
+        "interfaces": ["vpn0", "enp1s0"],
+        "ipv4": true,
+        "ipv6": true,
+        "services": ["_ssh._tcp", "_ipp._tcp"]
+      }
+    }
+  },
+  "default_outbound": "gateway",
+  "tun": {
+    "name": "vpn0",
+    "configure": true
+  }
+}

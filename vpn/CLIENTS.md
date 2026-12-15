@@ -66,6 +66,54 @@ Device objects contain `name`, `mtu`, `addresses`, `routes`, `dns`, and
 `configure`. `configure: false` means the operator or embedding application
 configures the interface and routing. It does not create a fake packet backend.
 
+## IP sessions, dynamic addresses and discovery
+
+[client-extensions.json](examples/client-extensions.json) is shared by Go
+and Rust. Replace its example host, script paths and interface names. Only
+`run` on an active IP tunnel executes the outbound's local `on_connect` and
+`on_disconnect` programs. They are absolute executable paths with no shell or
+arguments. The [event variables](README.md#local-notifications) include the
+outbound, actual transport, peer, assigned address, TUN and session ID.
+Scripts run with a minimal environment and bounded time, concurrency and
+queues. Handle disconnects idempotently, including takeover and shutdown.
+Remove either path to stop receiving that event. A failed script cannot
+change the forwarding decision.
+
+Go uses the [server dispatcher limits](README.md#local-notifications). Rust
+admits 64 sessions, runs up to eight programs at a time, discards output and
+allows five seconds per program and 15 seconds for shutdown. Both report
+disconnect reasons from local observations. A remote policy change or lease
+withdrawal can look like an ordinary close or `unknown` on the client.
+QUIC timeout logs measure elapsed time since the last observed session data.
+
+For server-managed DHCPv4, omit the local IPv4 address. The client receives a
+/32 in its authenticated IP configuration. No local DHCP client is required.
+A conflicting local IPv4 address fails the session. Local IPv6 settings can
+be retained. Explicit `tun.routes` and `tun.dns` override advertised values
+independently. DHCP-learned routes cannot cover the VPN endpoint or replace
+the default route. DHCP DNS remains informational. Set `tun.dns` to choose
+the resolver explicitly. Updated clients advertise support for these option
+rules independently of mDNS. Older clients receive only the leased address
+and explicit identity settings.
+Set `configure` to apply and replace negotiated settings automatically.
+On reconnect the primary TUN must be updated before packets use the new
+lease. Go retries a lost dynamic primary with backoff. Rust opens a new
+association on demand when a flow needs it. Both discard old flow mappings.
+Rust keeps IP connections separate from proxy connections, so retiring the
+native IP datagram context leaves proxy streams intact. Correct any rejected
+configuration before retrying. Proxy credentials and destination policy still
+apply.
+
+An outbound can include `mdns` with `interfaces` ordered as the named local
+TUN then LAN, selected family flags and optional `services`. Both ends
+must negotiate it. Removing the block disables reflection. A service list
+limits discovery to the common set. Omission permits independent `.local`
+lookups if the other side also permits them. Empty lists are invalid. Linux
+requires multicast support and permission to share UDP 5353 on the chosen
+interface. See [server requirements](README.md#mdns-and-dns-sd) and
+[isolated tests](README.md#isolated-extension-checks). Reflected records
+do not change routes, NAT, port ACLs or peer ping permission.
+
 ## Rules and connection ownership
 
 The first matching rule chooses an action. Supported types are `DOMAIN`,

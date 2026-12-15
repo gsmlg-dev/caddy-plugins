@@ -158,7 +158,7 @@ Each identity has the following fields:
 | `modes` | Explicit list drawn from `ip`, `tcp`, `udp`. |
 | `allowed_cidrs` | Required explicit destination networks. There is no default allow-all. |
 | `allowed_ports` | Optional TCP/UDP port allowlist. Omission permits all ports within allowed CIDRs. An empty directive or empty JSON array fails validation. |
-| `addresses` | Client-owned source addresses, each `/32` or `/128`; required for IP mode. |
+| `addresses` | Client-owned source addresses, each `/32` or `/128`. IP mode requires addresses or `dhcp`. |
 | `routes`, `dns` | Network configuration advertised to this client. |
 | `device` | Server-side TUN configuration; distinct from the client's assigned addresses. |
 | `max_flows` | Concurrent TCP/UDP/IP associations for this identity, default 256. |
@@ -186,6 +186,106 @@ interfaces on the same subnet, the server's `device.addresses` and the client's
 `addresses` still authorizes the individual client address as a `/32`. Linux
 installs the connected subnet route when it adds the interface address, so
 omit that prefix from the explicit route lists.
+
+## Optional IP session extensions
+
+[extensions.Caddyfile](examples/extensions.Caddyfile) and
+[client-extensions.json](examples/client-extensions.json) show a matching pair.
+Replace the host, interface names, networks and script paths before use.
+All three features are independent and disabled by omission. A named IP
+identity can combine any of them. Validation opens no devices or sockets,
+runs no programs and requests no leases.
+
+### Local notifications
+
+`on_connect` and `on_disconnect` each take one absolute local executable
+path. Set either or both. Caddy starts the program directly under its service
+account with closed input and discarded output. Protect executable files and
+their parent directories against modification by untrusted users. Use absolute
+paths inside scripts. No arguments, tokens, HTTP headers or inherited service
+environment are supplied.
+
+| Environment variable | Value |
+| --- | --- |
+| `VPN_EVENT`, `VPN_ROLE` | `connect` or `disconnect`, and `server` or `client` |
+| `VPN_SESSION_ID`, `VPN_INTERFACE` | Authenticated association ID and actual local TUN name |
+| `VPN_CLIENT_ID` or `VPN_OUTBOUND` | Local identity on the server or local outbound on the client |
+| `VPN_CLIENT_IP` | Primary assigned address without prefix, retained for disconnect |
+| `VPN_REMOTE_ADDR`, `VPN_PROTOCOL` | Observed peer socket address and `quic`, `h3` or `h2` |
+| `VPN_DISCONNECT_REASON` | On disconnect, one of `local_close`, `peer_close`, `timeout`, `transport_error`, `replaced`, `policy_revoked`, `lease_expired`, `shutdown` or `unknown` |
+
+The server queues connect after authentication, device attachment and the
+success reply, including HTTP configuration capsules. A takeover queues the old
+disconnect first. Transport migration, renewal and unrelated reloads preserve
+the session. Silent loss is detected when the transport times out. A server
+can observe an authenticated IP probe even though the local CLI probe does
+not run client scripts. Proxy streams and failed opens produce no events.
+
+Go serializes events per local name, runs at most eight scripts concurrently
+and reserves both notifications at admission. A full queue of 128 outstanding
+sessions rejects new hooked associations. Execution is limited to three
+seconds per program with five seconds to drain at shutdown. Failures are
+logged and do not delay packet forwarding. Use the session ID for idempotency.
+Crashes, forced termination or an exhausted shutdown deadline may lose events.
+
+### Existing DHCPv4 server
+
+Replace the identity's static IPv4 `addresses` with a `dhcp` block. Static
+IPv6 /128 addresses can remain. A named, running server TUN must have the
+specified `relay_address` in `device.addresses`. Reserve it outside the pool.
+The gateway binds that local address on UDP 67 and sends unicast relay
+requests to the numeric `server` on UDP 67. Configure the DHCP scope for
+`subnet` using `giaddr` and a route back to the relay. Allow UDP 67 in both
+directions. Linux may require `CAP_NET_BIND_SERVICE` in addition to
+`CAP_NET_ADMIN` and access to `/dev/net/tun`. There is no client broadcast
+or local address pool. The first configured server hostname and the identity
+name determine the stable client identifier, independently of the token.
+
+Only a validated ACK grants the lease address as a /32. With `configure`,
+Caddy installs a host return route unless one already exists, verifies its
+device and deletes only a route it created. Without it, provide the return
+path yourself. For multiple identities in one scope, use distinct TUN names,
+distinct gateway /32 addresses and one dynamic /32 return route per lease.
+Overlapping connected gateway prefixes are rejected. Provide LAN return
+routes through the VPN gateway and enable host forwarding separately.
+
+Identity `routes` and `dns` take priority over DHCP. To accept specific
+classless routes or DNS servers when the corresponding identity setting is
+absent, add `allowed_routes 192.168.50.0/24` or `allowed_dns 192.168.50.53`
+inside `dhcp`. Both default to empty. Router and default-route options are
+ignored. DHCP DNS is session metadata and never implicitly changes the
+client system resolver. Only clients offering `dhcp-options-v1` receive
+these learned options. Older clients still receive their leased /32 and
+explicit identity settings. These options grant no new ACL access.
+
+A rapid reconnect can reuse a valid binding for three seconds after
+disconnect. Renewal and rebinding retry the configured server only. A NAK,
+expiry or changed assignment ends the association. A new handshake applies
+the fresh configuration. Acquisition or routing failure refuses the IP
+association with `lease_unavailable` or a transport timeout. See the
+[DHCP relay guide](dhcp/README.md) for option handling and live tests.
+To disable DHCP, restore a static /32 and remove the block.
+
+### mDNS and DNS-SD
+
+Both ends must opt in. Specify `interfaces <tun> <lan>` and one or both of
+`ipv4` and `ipv6`. Use local names and an up, multicast-capable LAN.
+Linux needs permission to bind the interface and share UDP 5353, typically
+`CAP_NET_RAW`. Check the reported socket error for exclusive local listeners.
+Each reflector joins only the selected groups (`224.0.0.251` and `ff02::fb`)
+and emits with TTL or Hop Limit 255. The [protocol](spec/PROTOCOL.md)
+defines session-scoped capsules and the bounded QU reply window.
+
+The intersection of both family and service lists applies. An omitted
+`services` allows all supported DNS-SD services and standalone `.local`
+lookups on that side. An explicitly empty list is invalid. A service filter
+limits address records and hostname lookups to associated SRV targets.
+An empty intersection or an older peer leaves discovery off. Removing
+either block disables reflection. The last local subscriber releases the
+membership and socket. Discovery is separate from unicast DNS, routing,
+firewall policy and actual service access. IPv6 link-local addresses do
+not become routable. Check the target address, route and authorized port
+separately. No NAT or destination access is added.
 
 ## TUN and MTU
 
@@ -255,3 +355,38 @@ Primary protocol references: [QUIC](https://www.rfc-editor.org/rfc/rfc9000),
 [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298),
 [CONNECT-IP](https://www.rfc-editor.org/rfc/rfc9484), and
 [Caddy module lifecycle](https://caddyserver.com/docs/extending-caddy#module-lifecycle).
+
+### Isolated extension checks
+
+Run from the repository root on Linux with user, mount and network namespaces,
+`ip`, `nsenter`, `mount`, `tc`, `ping`, OpenSSL, Python 3.12+, dnsmasq and TUN support.
+Set `VPN_DHCP_DNSMASQ` if dnsmasq is outside PATH. Build `bin/caddy-vpn`
+with `./scripts/check-builds.sh` before running the combined check.
+
+```sh
+go test -mod=readonly -race ./vpn/...
+go build -mod=readonly -o bin/caddy-vpn-client ./cmd/caddy-vpn-client
+cargo build --locked --manifest-path rust/Cargo.toml -p gsmlg-vpn-client
+./vpn/dhcp/run-live.sh
+./vpn/mdns/test-network.sh
+python3 vpn/integration/extensions_linux.py
+unshare -Urn sh -c 'ip link set lo up && VPN_PRIVILEGED_TUN=1 go test -count=1 -race -mod=readonly ./vpn/device'
+```
+
+The combined check runs the real gateway, both clients and dnsmasq across
+veth links, including separate LANs. It forces each transport and blocks
+outer UDP for fallback. It checks event counts, unrelated reload, address
+and route replacement on the same TUN, simultaneous return routes, packet
+ACLs, filtered discovery and cleanup. A private resolver configuration
+checks real system lookups against an isolated dnsmasq before, during and
+after the tunnel. A recording `resolvectl` stand-in checks explicit DNS
+changes, rollback on exit and suppression of DHCP DNS. These namespaces
+have no host LAN attached and leave the host resolver alone.
+
+Set `VPN_TEST_AVAHI=1` for the combined check to run `avahi-daemon` alongside
+the client reflector. This requires an existing `/run/avahi-daemon` directory,
+`unshare --map-auto` and subordinate user and group IDs. The test mounts
+a private temporary filesystem over the daemon directory. Set
+`VPN_TEST_LEGACY_CLIENT=/absolute/path/to/older/caddy-vpn-client` to connect
+an older second peer over QUIC, H3 and H2 and check the assigned address,
+explicit routes, port policy and absence of DHCP DNS changes.

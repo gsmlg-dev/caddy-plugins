@@ -1,0 +1,40 @@
+{
+	vpn {
+		server home {
+			server_names vpn.example.com
+			identity laptop {
+				token {env.VPN_LAPTOP_TOKEN}
+				modes ip
+				allowed_cidrs 10.100.24.1/32 192.168.50.0/24
+				routes 10.100.24.1/32 192.168.50.0/24
+				device {
+					name vpn0
+					addresses 10.100.24.1/24
+					configure
+				}
+				on_connect /etc/caddy/vpn/connected.sh
+				on_disconnect /etc/caddy/vpn/disconnected.sh
+				dhcp {
+					server 10.100.0.1
+					relay_address 10.100.24.1
+					subnet 10.100.24.0/24
+				}
+				mdns {
+					interfaces vpn0 eth0
+					ipv4
+					ipv6
+					services _ssh._tcp _ipp._tcp
+				}
+			}
+		}
+	}
+	servers {
+		packet_conn_wrappers {
+			vpn home
+		}
+	}
+}
+vpn.example.com {
+	vpn home
+	respond "VPN gateway"
+}
