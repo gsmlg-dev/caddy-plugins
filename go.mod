@@ -12,6 +12,7 @@ require (
 	github.com/hashicorp/go-plugin v1.6.3
 	github.com/klauspost/compress v1.20.1
 	github.com/libdns/route53 v1.6.0
+	github.com/miekg/dns v1.1.73
 	github.com/minio/minio-go/v7 v7.0.94
 	github.com/oschwald/maxminddb-golang/v2 v2.9.1
 	github.com/quic-go/quic-go v0.63.0
@@ -108,7 +109,6 @@ require (
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mgutz/ansi v0.0.0-20200706080929-d51e80ef957d // indirect
 	github.com/mholt/acmez/v3 v3.1.7 // indirect
-	github.com/miekg/dns v1.1.73 // indirect
 	github.com/minio/crc64nvme v1.0.1 // indirect
 	github.com/minio/md5-simd v1.1.2 // indirect
 	github.com/mitchellh/copystructure v1.2.0 // indirect
