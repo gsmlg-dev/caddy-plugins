@@ -87,6 +87,13 @@ func (r Remote) prepare() (Remote, *tls.Config, error) {
 	return r, cfg, nil
 }
 
+// A prepared remote may try every configured transport before sending one
+// authenticated Open. Open is never retried on the next transport.
+func (r Remote) setupTimeout() time.Duration {
+	attempt := time.Duration(r.DialTimeoutMS) * time.Millisecond
+	return time.Duration(len(r.Protocols))*attempt + attempt
+}
+
 // PacketSession retains message boundaries. Protocol reports h2-capsule for the
 // reliable fallback so callers never confuse it with an unreliable DATAGRAM.
 type PacketSession interface {

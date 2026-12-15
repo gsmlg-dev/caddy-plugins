@@ -289,8 +289,7 @@ func (c *Client) exchangeDNS(parent context.Context, network string, raw []byte)
 // attempt. Allow another interval for the authenticated open, then the DNS
 // response timeout. Direct connections keep the original five-second budget.
 func (c *Client) dnsExchangeContext(parent context.Context, name string) (context.Context, context.CancelFunc) {
-	r := c.cfg.Outbounds[name]
-	setup := time.Duration(len(r.Protocols)+1) * time.Duration(r.DialTimeoutMS) * time.Millisecond
+	setup := c.cfg.Outbounds[name].setupTimeout()
 	return context.WithTimeout(parent, setup+dnsResponseTimeout)
 }
 

@@ -107,7 +107,7 @@ func New(input Config) (*Client, error) {
 		if err != nil {
 			return nil, fmt.Errorf("outbound %s: %w", name, err)
 		}
-		// Keep dial defaults for DNS timeout budgeting, but never persist
+		// Keep dial defaults for DNS and probe timeout budgeting, but never persist
 		// credentials resolved from TokenEnv during validation.
 		r.Protocols, r.DialTimeoutMS = prepared.Protocols, prepared.DialTimeoutMS
 		cfg.Outbounds[name] = r
@@ -453,15 +453,21 @@ func (c *Client) DialContext(ctx context.Context, network, target, inbound strin
 	return c.dialTCPOutbound(ctx, name, target)
 }
 func (c *Client) dialTCPOutbound(ctx context.Context, name, target string) (net.Conn, error) {
+	conn, err := c.openTCPOutbound(ctx, name, target)
+	if !special(name) && ctx.Err() == nil {
+		c.recordHealth(name, err, 0)
+	}
+	return conn, err
+}
+
+func (c *Client) openTCPOutbound(ctx context.Context, name, target string) (net.Conn, error) {
 	if name == "reject" {
 		return nil, errors.New("connection rejected by rule")
 	}
-	if name == "direct" {
+	if strings.EqualFold(name, "direct") {
 		return c.directDialer().DialContext(ctx, "tcp", target)
 	}
-	conn, err := DialTCP(ctx, c.cfg.Outbounds[name], target)
-	c.recordHealth(name, err, 0)
-	return conn, err
+	return DialTCP(ctx, c.cfg.Outbounds[name], target)
 }
 func (c *Client) DialUDP(ctx context.Context, target, inbound string) (PacketSession, error) {
 	m, err := c.metadata("udp", target, inbound)
@@ -504,26 +510,18 @@ func (c *Client) recordHealth(name string, err error, latency time.Duration) {
 	c.health[name] = health{checked: true, healthy: err == nil, latency: latency, checkedAt: time.Now()}
 	c.mu.Unlock()
 }
+
+const probeResponseTimeout = 5 * time.Second
+
 func (c *Client) probeGroup(ctx context.Context, _ string, g Group) {
 	ticker := time.NewTicker(time.Duration(g.IntervalSeconds) * time.Second)
 	defer ticker.Stop()
 	for {
 		for _, name := range g.Members {
-			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			start := time.Now()
-			transport := &http.Transport{Proxy: nil, DialContext: func(x context.Context, _, target string) (net.Conn, error) { return c.dialTCPOutbound(x, name, target) }, DisableKeepAlives: true}
-			hc := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-			req, _ := http.NewRequestWithContext(probeCtx, http.MethodGet, g.URL, nil)
-			resp, err := hc.Do(req)
-			if err == nil {
-				_ = resp.Body.Close()
-				if resp.StatusCode >= 500 {
-					err = fmt.Errorf("probe status %d", resp.StatusCode)
-				}
+			if ctx.Err() != nil {
+				return
 			}
-			c.recordHealth(name, err, time.Since(start))
-			transport.CloseIdleConnections()
-			cancel()
+			c.probeMember(ctx, name, g.URL)
 		}
 		select {
 		case <-ctx.Done():
@@ -532,6 +530,48 @@ func (c *Client) probeGroup(ctx context.Context, _ string, g Group) {
 		}
 	}
 }
+
+func (c *Client) probeMember(parent context.Context, name, rawURL string) {
+	start := time.Now()
+	setup := c.cfg.Outbounds[name].setupTimeout()
+	ctx, cancel := context.WithTimeout(parent, setup+probeResponseTimeout)
+	defer cancel()
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(_ context.Context, _, target string) (net.Conn, error) {
+			// net/http detaches its dial context from request cancellation.
+			// This transport only serves this probe, including a late dial.
+			conn, err := c.openTCPOutbound(ctx, name, target)
+			if err != nil {
+				return nil, err
+			}
+			// Unused setup time must not extend the HTTP(S) response budget.
+			if err := conn.SetDeadline(time.Now().Add(probeResponseTimeout)); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			return conn, nil
+		},
+	}
+	defer transport.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err == nil {
+		var resp *http.Response
+		resp, err = transport.RoundTrip(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 500 {
+				err = fmt.Errorf("probe status %d", resp.StatusCode)
+			}
+		}
+	}
+	// Only the final HTTP outcome updates health. A canceled client or a
+	// detached dial finishing later must not change the next selection.
+	if parent.Err() == nil {
+		c.recordHealth(name, err, time.Since(start))
+	}
+}
+
 func (c *Client) directDialer() *net.Dialer {
 	d := &net.Dialer{Timeout: 10 * time.Second, Control: socketControl(c.cfg.EgressInterface)}
 	d.Resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
