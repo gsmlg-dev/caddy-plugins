@@ -298,3 +298,54 @@ traffic on port 443, handshake profile fallback and authorization failures.
 * [RFC 9484: CONNECT-IP](https://www.rfc-editor.org/rfc/rfc9484.html)
 * [RFC 8441: HTTP/2 Extended CONNECT](https://www.rfc-editor.org/rfc/rfc8441.html)
 * [RFC 9220: HTTP/3 Extended CONNECT](https://www.rfc-editor.org/rfc/rfc9220.html)
+
+## 8. Optional IP extensions
+
+An IP Reply with capability `dhcpv4` assigns a leased IPv4 /32 as the first
+address. The server owns renewals. A withdrawn or changed lease closes the IP
+association and requires a fresh handshake. Clients that can distinguish
+learned options offer `dhcp-options-v1` in native IP Open capabilities or
+`X-VPN-DHCP-Options: 1` on CONNECT-IP. Without this offer, send only the
+leased address and explicitly configured identity settings. With the offer,
+`dhcp-routes` and `dhcp-dns` identify snapshots learned from explicitly
+allowed DHCP options when the corresponding identity setting is absent.
+Reject learned routes covering the outer peer. Never install DHCP DNS in the
+system resolver implicitly. Configuration capsules still match the Reply
+exactly. Lease failure is `lease_unavailable` (HTTP 403 with X-VPN-Error of
+that value). No fallback.
+
+### mDNS version 1
+
+Only a running TUN client offers one capability string of the form
+`mdns-v1/46/_ipp._tcp,_ssh._tcp` in native Open capabilities or the
+`X-VPN-MDNS` CONNECT-IP request header. Family digits are 4, 6 or 46.
+The final component is * for unrestricted local discovery or a comma-separated
+list of lowercase DNS-SD service types without .local. Bound the string to
+1024 ASCII bytes. The server returns the intersection in Reply capabilities,
+omitting it if empty, unsupported or disabled. Clients reject an expanded
+selection. Older peers ignore the offer. Neither side sends or processes mDNS
+without a selection. Interface names, script paths and credentials are local.
+
+After the successful Reply (and initial HTTP configuration capsules), both
+directions of the authenticated IP association stream carry QUIC-varint
+Capsules. Native uses the Open stream for these capsules. H2 and H3 use
+the existing CONNECT-IP stream even when IP packets use H3 DATAGRAM.
+Private type 0x47534d carries exactly one message. Its payload is
+
+| Bytes | Meaning |
+| --- | --- |
+| 0 | IP family 4 or 6 |
+| 1 | 0 for ordinary multicast, 1 for a QU query, 2 for its unicast reply |
+| 2..9 | Big-endian u64 request ID, zero for multicast, nonzero for QU |
+| 10..end | One complete DNS message, 12..9000 bytes |
+
+The origin assigns an opaque ID to a QU query and retains the local source
+address on its configured LAN for at most five seconds. Return an answer only
+to that source on UDP 5353 for a matching live query, family and session.
+The remote endpoint associates answers with the original questions. No
+forwarding target address is supplied by the peer. Check QR, family, scope,
+record policy and query association locally. Suppress reflected copies and
+bound queues, rates and cached queries per association. Count and discard
+oversize messages without truncation. Ignore unsupported capsules and discard
+invalid mDNS messages. Framing or stream failure closes the association.
+No IP or UDP datagram context, general packet ACL, route or port changes.

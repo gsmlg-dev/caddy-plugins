@@ -11,7 +11,7 @@ pub use packet::*;
 pub const ALPN: &[u8] = b"gsmlg-vpn/1";
 pub const VERSION: u32 = 1;
 pub const MAX_CONTROL: usize = 65_536;
-pub const MAX_CAPSULE: usize = 1_048_576;
+pub const MAX_CAPSULE: usize = 65_543;
 pub const MAX_VARINT: u64 = (1 << 62) - 1;
 pub const DATAGRAM_CAPSULE: u64 = 0;
 

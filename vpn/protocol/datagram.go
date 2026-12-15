@@ -8,6 +8,7 @@ import (
 
 const (
 	MaxVarint                 uint64 = 1<<62 - 1
+	CapsuleMDNS               uint64 = 0x47534d
 	CapsuleDatagram           uint64 = 0
 	CapsuleAddressAssign      uint64 = 1
 	CapsuleAddressRequest     uint64 = 2

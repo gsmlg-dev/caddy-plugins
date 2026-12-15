@@ -19,3 +19,8 @@ outbound/rule index. Test programs must read the fixtures directly; maintaining
 separate translated copies would defeat their interoperability purpose.
 
 All addresses and credentials in these files are synthetic test data.
+
+The `lease-with-mdns` Reply advertises a DHCPv4 host and negotiated service.
+The `mdns-ipv6-qu` capsule carries a unicast-response PTR question for
+`_ssh._tcp.local.` with opaque request ID 1234. Both language suites verify
+the complete control frame and capsule bytes.

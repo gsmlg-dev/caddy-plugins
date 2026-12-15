@@ -19,12 +19,14 @@ import (
 )
 
 const (
-	ALPN           = "gsmlg-vpn/1"
-	Version        = 1
-	MaxControlSize = 65536
-	MaxPacketSize  = 65535
-	MaxConfigSize  = 8192
-	ConfigHeader   = "X-VPN-Config"
+	ALPN                  = "gsmlg-vpn/1"
+	Version               = 1
+	MaxControlSize        = 65536
+	MaxPacketSize         = 65535
+	MaxConfigSize         = 8192
+	ConfigHeader          = "X-VPN-Config"
+	DHCPOptionsCapability = "dhcp-options-v1"
+	DHCPOptionsHeader     = "X-VPN-DHCP-Options"
 )
 
 var (
