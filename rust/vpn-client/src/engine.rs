@@ -416,19 +416,12 @@ impl Engine {
     pub async fn probe_url(&self, name: &str, url: &str) -> Result<Health> {
         let started = Instant::now();
         let uri: http::Uri = url.parse()?;
-        let host = uri.host().context("probe URL has no host")?;
-        let secure = uri.scheme_str() == Some("https");
-        let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-        let target = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        let mut stream = self.tcp_via(name, &target).await?;
-        if secure {
+        let target = crate::config::HttpTarget::from_uri(&uri)?;
+        let mut stream = self.tcp_via(name, &target.address).await?;
+        if uri.scheme_str() == Some("https") {
             let cfg = crate::config::Outbound {
-                address: target.clone(),
-                server_name: host.into(),
+                address: target.address,
+                server_name: target.host,
                 token: String::new(),
                 token_env: String::new(),
                 ca_file: String::new(),
@@ -439,7 +432,7 @@ impl Engine {
                 tokio_rustls::TlsConnector::from(Arc::new(transport::tls(&cfg, b"http/1.1")?));
             stream = Box::new(
                 tls.connect(
-                    rustls::pki_types::ServerName::try_from(host.to_string())?,
+                    rustls::pki_types::ServerName::try_from(cfg.server_name)?,
                     stream,
                 )
                 .await?,
@@ -448,8 +441,11 @@ impl Engine {
         let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
         stream
             .write_all(
-                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
-                    .as_bytes(),
+                format!(
+                    "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    target.authority
+                )
+                .as_bytes(),
             )
             .await?;
         let mut head = Vec::with_capacity(128);
