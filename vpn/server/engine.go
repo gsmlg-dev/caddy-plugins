@@ -288,6 +288,8 @@ func (e *Engine) requestContext(parent context.Context) (context.Context, func()
 }
 
 type association struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
 	backend  device.PacketConn
 	reply    protocol.Reply
 	identity *identity
@@ -299,7 +301,12 @@ type association struct {
 
 func (a *association) Close() error {
 	var err error
-	a.once.Do(func() { a.closed.Store(true); err = a.backend.Close(); a.release() })
+	a.once.Do(func() {
+		a.closed.Store(true)
+		a.cancel()
+		err = a.backend.Close()
+		a.release()
+	})
 	return err
 }
 func (a *association) Write(ctx context.Context, p []byte) error {
@@ -410,9 +417,11 @@ func (e *Engine) openAssociation(ctx context.Context, i *identity, open protocol
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	ok := false
 	defer func() {
 		if !ok {
+			cancel()
 			release()
 		}
 	}()
@@ -456,11 +465,8 @@ func (e *Engine) openAssociation(ctx context.Context, i *identity, open protocol
 		return nil, errors.New("backend returned no packet interface")
 	}
 	ok = true
-	a := &association{backend: backend, identity: i, mode: open.Mode, reply: reply, release: release}
+	a := &association{ctx: ctx, cancel: cancel, backend: backend, identity: i, mode: open.Mode, reply: reply, release: release}
 	if open.Mode == "ip" {
-		e.mu.Lock()
-		e.ipSessions[i.name] = a
-		e.mu.Unlock()
 		a.release = func() {
 			e.mu.Lock()
 			if e.ipSessions[i.name] == a {
@@ -469,6 +475,9 @@ func (e *Engine) openAssociation(ctx context.Context, i *identity, open protocol
 			e.mu.Unlock()
 			release()
 		}
+		e.mu.Lock()
+		e.ipSessions[i.name] = a
+		e.mu.Unlock()
 	}
 	return a, nil
 }
