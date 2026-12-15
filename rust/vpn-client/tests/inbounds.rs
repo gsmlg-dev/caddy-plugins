@@ -190,3 +190,165 @@ async fn dns_udp_tcp_answers_populate_domain_rules() -> Result<()> {
     .await
     .context("DNS test timeout")?
 }
+
+#[tokio::test]
+async fn ipv6_forward_proxy_and_probe_use_one_pair_of_brackets() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let origin = TcpListener::bind("[::1]:0").await?;
+        let authority = origin.local_addr()?;
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = proxy.local_addr()?;
+        let _proxy = TaskGuard(vec![tokio::spawn(async move {
+            let _ = inbound::http_proxy(engine(), proxy).await;
+        })]);
+        let server = tokio::spawn(async move {
+            for path in ["/forward", "/probe?q=1"] {
+                let (mut conn, _) = origin.accept().await?;
+                let mut data = Vec::new();
+                while !data.ends_with(b"\r\n\r\n") {
+                    data.push(conn.read_u8().await?);
+                }
+                let headers = std::str::from_utf8(&data)?;
+                assert!(headers.starts_with(&format!("GET {path} HTTP/1.1\r\n")));
+                let hosts: Vec<_> = headers
+                    .lines()
+                    .filter(|h| h.to_ascii_lowercase().starts_with("host:"))
+                    .collect();
+                assert_eq!(hosts, [format!("Host: {authority}")]);
+                conn.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut conn = TcpStream::connect(addr).await?;
+        conn.write_all(
+            format!("GET http://{authority}/forward HTTP/1.1\r\nHost: ignored.test\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+        conn.shutdown().await?;
+        let mut response = Vec::new();
+        conn.read_to_end(&mut response).await?;
+        assert!(
+            response.starts_with(b"HTTP/1.1 204"),
+            "response: {response:?}"
+        );
+        let health = engine()
+            .probe_url("direct", &format!("http://{authority}/probe?q=1"))
+            .await?;
+        assert!(health.healthy);
+        server.await??;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("IPv6 HTTP test timed out")?
+}
+
+#[tokio::test]
+async fn ipv6_https_probe_starts_tls_with_an_ip_identity() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let origin = TcpListener::bind("[::1]:0").await?;
+        let authority = origin.local_addr()?;
+        let server = async {
+            let (stream, _) = origin.accept().await?;
+            let start =
+                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream)
+                    .await?;
+            let hello = start.client_hello();
+            // A literal IP is verified as an IP SAN, never sent as DNS SNI.
+            assert!(hello.server_name().is_none());
+            assert_eq!(hello.alpn().unwrap().collect::<Vec<_>>(), [b"http/1.1"]);
+            // No server certificate is supplied. The probe must fail closed.
+            Ok::<_, anyhow::Error>(())
+        };
+        let engine = engine();
+        let url = format!("https://{authority}/");
+        let (served, result) = tokio::join!(server, engine.probe_url("direct", &url));
+        served?;
+        assert!(result.is_err());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("IPv6 TLS ClientHello timeout")?
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn proxy_with_physical_egress_resolves_its_dns_hostname_on_demand() -> Result<()> {
+    use hickory_proto::{
+        op::{Message, MessageType},
+        rr::{RData, Record, RecordType, rdata::A},
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let tcp = TcpListener::bind("localhost:0").await?;
+        let local = tcp.local_addr()?;
+        let udp = UdpSocket::bind(local).await?;
+        let upstream = format!("localhost:{}", local.port());
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "default_outbound":"direct","dns_upstream":upstream,"egress_interface":"lo"
+        }))?;
+        let _guard = gsmlg_vpn_client::platform::prepare(&mut cfg).await?;
+        assert_eq!(cfg.dns_upstream, upstream);
+        let engine = Engine::new(cfg)?;
+        // A query to the resolver itself must not ask it to resolve itself.
+        let mut tcp_query = engine.tcp_via("direct", &upstream).await?;
+        tcp_query.write_all(b"tcp").await?;
+        let (mut received, _) = tcp.accept().await?;
+        let mut data = [0; 3];
+        received.read_exact(&mut data).await?;
+        assert_eq!(&data, b"tcp");
+        let pipe = engine.udp_via("direct", &upstream).await?;
+        pipe.send.send(bytes::Bytes::from_static(b"udp")).await?;
+        let mut data = [0; 512];
+        let n = udp.recv(&mut data).await?;
+        assert_eq!(&data[..n], b"udp");
+
+        // Other names must still use the configured resolver on the bound path.
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let target = format!("origin.test:{}", origin.local_addr()?.port());
+        let serve = async {
+            for kind in [RecordType::A, RecordType::AAAA] {
+                let (n, peer) = udp.recv_from(&mut data).await?;
+                let mut answer = Message::from_vec(&data[..n])?;
+                let question = answer.queries()[0].clone();
+                assert_eq!(question.name().to_utf8(), "origin.test.");
+                assert_eq!(question.query_type(), kind);
+                answer.set_message_type(MessageType::Response);
+                if kind == RecordType::A {
+                    answer.add_answer(Record::from_rdata(
+                        question.name().clone(),
+                        30,
+                        RData::A(A(std::net::Ipv4Addr::LOCALHOST)),
+                    ));
+                }
+                udp.send_to(&answer.to_vec()?, peer).await?;
+            }
+            origin.accept().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(serve, engine.tcp_via("direct", &target))?;
+
+        for invalid_id in [true, false] {
+            let invalid_reply = async {
+                let (n, peer) = udp.recv_from(&mut data).await?;
+                let mut reply = Message::from_vec(&data[..n])?;
+                reply.set_message_type(MessageType::Response);
+                if invalid_id {
+                    let id = reply.id().wrapping_add(1);
+                    reply.set_id(id);
+                } else {
+                    reply.take_queries();
+                }
+                udp.send_to(&reply.to_vec()?, peer).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (served, result) = tokio::join!(invalid_reply, engine.tcp_via("direct", &target));
+            served?;
+            let error = result.err().context("mismatched DNS reply was accepted")?;
+            assert!(error.to_string().contains("mismatched bound DNS response"));
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("proxy resolver bootstrap timeout")?
+}

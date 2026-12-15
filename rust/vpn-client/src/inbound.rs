@@ -224,22 +224,22 @@ async fn http_connection(
                 .await?;
             bail!("HTTP proxy requires absolute http URL or CONNECT");
         }
-        let host = uri.host().context("HTTP target host missing")?;
-        let port = uri.port_u16().unwrap_or(80);
-        let target = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
+        let target = crate::config::HttpTarget::from_uri(&uri)?;
         let mut out = format!(
-            "{method} {} HTTP/1.1\r\n",
-            uri.path_and_query().map(|p| p.as_str()).unwrap_or("/")
+            "{method} {} HTTP/1.1\r\nHost: {}\r\n",
+            uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"),
+            target.authority,
         )
         .into_bytes();
         for header in request.headers.iter() {
-            if ["proxy-authorization", "proxy-connection", "connection"]
-                .iter()
-                .any(|n| header.name.eq_ignore_ascii_case(n))
+            if [
+                "host",
+                "proxy-authorization",
+                "proxy-connection",
+                "connection",
+            ]
+            .iter()
+            .any(|n| header.name.eq_ignore_ascii_case(n))
             {
                 continue;
             }
@@ -249,7 +249,7 @@ async fn http_connection(
             out.extend_from_slice(b"\r\n");
         }
         out.extend_from_slice(b"Connection: close\r\n\r\n");
-        (target, Some(out))
+        (target.address, Some(out))
     };
     let mut meta = engine.metadata(&target, "tcp", "http")?;
     meta.src_ip = peer.ip().to_string();

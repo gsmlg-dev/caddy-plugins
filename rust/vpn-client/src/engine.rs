@@ -8,13 +8,13 @@ use gsmlg_vpn_rules::{Metadata, Policy, normalize_outbound};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    net::IpAddr,
-    sync::{Arc, RwLock},
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Mutex, mpsc},
+    sync::{OnceCell, mpsc},
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -42,6 +42,49 @@ mod tests {
                 .expect("fell back to DIRECT");
             assert!(transport::terminal(&error));
         }
+    }
+    #[tokio::test]
+    async fn shared_ip_handshake_failure_isolated_from_proxy_and_retried_next_time() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let engine = Engine::new(serde_json::from_value(serde_json::json!({
+            "outbounds":{"edge":{"address":listener.local_addr()?.to_string(),
+                "server_name":"vpn.test","token":"test","protocols":["h2"],"dial_timeout_ms":1000}},
+            "default_outbound":"edge"
+        }))?)?;
+        // Two IP selectors share one attempt. The proxy and the subsequent
+        // reconnect each start another. Close after receiving the ClientHello.
+        let server = async {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await?;
+                assert_eq!(stream.read_u8().await?, 22);
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let clients = async {
+            let (first, second, proxy) = tokio::join!(
+                engine.named_for("edge", true),
+                engine.named_for("edge", true),
+                engine.named("edge")
+            );
+            let retry = engine.named_for("edge", true).await;
+            let [first, second, proxy, retry] = [first, second, proxy, retry].map(|result| {
+                result
+                    .err()
+                    .expect("handshake succeeded unexpectedly")
+                    .downcast::<ConnectError>()
+                    .unwrap()
+                    .0
+            });
+            assert!(Arc::ptr_eq(&first, &second));
+            assert!(!Arc::ptr_eq(&first, &proxy));
+            assert!(!Arc::ptr_eq(&first, &retry));
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::try_join!(server, clients)
+        })
+        .await??;
+        Ok(())
     }
     #[test]
     fn shared_ip_does_not_select_direct_by_the_last_dns_answer() {
@@ -142,12 +185,44 @@ impl DnsEntry {
     }
 }
 
-// Native IP owns datagram context zero for the life of its connection.
-// Retiring that connection must leave unrelated proxy streams intact.
+// Share the outcome of one handshake across simultaneous selectors, including
+// the original error chain used to distinguish terminal TLS failures.
+#[derive(Clone, Debug)]
+struct ConnectError(Arc<anyhow::Error>);
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for ConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref().as_ref())
+    }
+}
+
+type Attempt = Arc<OnceCell<Result<Arc<dyn Remote>, ConnectError>>>;
+
 #[derive(Default)]
 struct Connections {
-    proxy: Mutex<Option<Arc<dyn Remote>>>,
-    ip: Mutex<Option<Arc<dyn Remote>>>,
+    // Native IP context zero is connection-scoped. Ending an IP session
+    // must not disconnect proxy streams that happen to use the same node.
+    ip: Mutex<Attempt>,
+    proxy: Mutex<Attempt>,
+}
+
+impl Connections {
+    fn attempt(&self, ip: bool) -> Attempt {
+        let slot = if ip { &self.ip } else { &self.proxy };
+        let mut current = slot.lock().unwrap();
+        if let Some(outcome) = current.get()
+            && !matches!(outcome, Ok(remote) if !remote.closed())
+        {
+            *current = Attempt::default();
+        }
+        current.clone()
+    }
 }
 
 pub struct Engine {
@@ -155,6 +230,7 @@ pub struct Engine {
     pub events: crate::events::Dispatcher,
     pub policy: Policy,
     remotes: BTreeMap<String, Connections>,
+    proxy_dns: OnceCell<String>,
     pub health: RwLock<BTreeMap<String, Health>>,
     pub dns_cache: RwLock<BTreeMap<IpAddr, DnsEntry>>,
 }
@@ -162,7 +238,7 @@ pub struct Engine {
 impl Engine {
     #[cfg(test)]
     pub(crate) async fn inject_remote(&self, name: &str, remote: Arc<dyn Remote>) {
-        *self.remotes.get(name).unwrap().ip.lock().await = Some(remote);
+        *self.remotes[name].ip.lock().unwrap() = Arc::new(OnceCell::new_with(Some(Ok(remote))));
     }
     pub fn new(config: Config) -> Result<Arc<Self>> {
         config.validate()?;
@@ -177,6 +253,7 @@ impl Engine {
             events: crate::events::Dispatcher::default(),
             policy,
             remotes,
+            proxy_dns: OnceCell::new(),
             health: RwLock::new(BTreeMap::new()),
             dns_cache: RwLock::new(BTreeMap::new()),
         }))
@@ -202,18 +279,24 @@ impl Engine {
         self.named_for(name, false).await
     }
     async fn named_for(&self, name: &str, ip: bool) -> Result<Arc<dyn Remote>> {
-        let cfg = self
-            .config
-            .outbounds
+        let slots = self
+            .remotes
             .get(name)
             .context("target is not a VPN outbound")?;
-        let slots = &self.remotes[name];
-        let mut remote = if ip { &slots.ip } else { &slots.proxy }.lock().await;
-        if let Some(remote) = remote.as_ref()
-            && !remote.closed()
-        {
-            return Ok(remote.clone());
-        }
+        // Only cell replacement takes the mutex. No lock spans transport I/O.
+        // If the initializer is canceled, another waiter can take over.
+        let attempt = slots.attempt(ip);
+        let result = attempt
+            .get_or_init(|| async {
+                self.connect_remote(name)
+                    .await
+                    .map_err(|err| ConnectError(Arc::new(err)))
+            })
+            .await;
+        Ok(result.clone()?)
+    }
+    async fn connect_remote(&self, name: &str) -> Result<Arc<dyn Remote>> {
+        let cfg = &self.config.outbounds[name];
         let started = Instant::now();
         match transport::connect(cfg).await {
             Ok(connection) => {
@@ -225,7 +308,6 @@ impl Engine {
                         protocol: connection.protocol().into(),
                     },
                 );
-                *remote = Some(connection.clone());
                 Ok(connection)
             }
             // A terminal failure must not make DIRECT the first candidate
@@ -304,6 +386,32 @@ impl Engine {
         }
         bail!("no available outbound: {}", errors.join("; "))
     }
+    // With physical egress binding, platform::resolve needs a numeric resolver.
+    // A proxy can bootstrap it lazily. TUN endpoints must already be pinned
+    // before route installation and must never re-enter the system resolver.
+    async fn direct_target<'a>(&'a self, target: &'a str) -> Result<(&'a str, &'a str)> {
+        let dns = self.config.dns_upstream.as_str();
+        if self.config.tun.is_some()
+            || self.config.egress_interface.is_empty()
+            || target.parse::<SocketAddr>().is_ok()
+            || dns.parse::<SocketAddr>().is_ok()
+        {
+            return Ok((target, dns));
+        }
+        let address = self
+            .proxy_dns
+            .get_or_try_init(|| async {
+                tokio::net::lookup_host(dns)
+                    .await?
+                    .next()
+                    .map(|address| address.to_string())
+                    .context("DNS upstream resolved to no addresses")
+            })
+            .await?;
+        // A local DNS request targets the resolver itself.
+        Ok((if target == dns { address } else { target }, address))
+    }
+
     pub async fn tcp(&self, meta: &Metadata, target: &str) -> Result<Stream> {
         let decision = self.policy.decide(meta);
         self.tcp_via(&decision.outbound, target).await
@@ -315,14 +423,10 @@ impl Engine {
                 .await
                 .context("VPN TCP open timeout")?
         } else {
-            let socket = tokio::time::timeout(
-                Duration::from_secs(15),
-                crate::platform::tcp_connect(
-                    target,
-                    &self.config.dns_upstream,
-                    &self.config.egress_interface,
-                ),
-            )
+            let socket = tokio::time::timeout(Duration::from_secs(15), async {
+                let (target, dns) = self.direct_target(target).await?;
+                crate::platform::tcp_connect(target, dns, &self.config.egress_interface).await
+            })
             .await??;
             socket.set_nodelay(true)?;
             Ok(Box::new(socket))
@@ -339,15 +443,12 @@ impl Engine {
                 .await
                 .context("VPN UDP open timeout")?;
         }
-        let dest = crate::platform::resolve(
-            target,
-            &self.config.dns_upstream,
-            &self.config.egress_interface,
-        )
-        .await?
-        .into_iter()
-        .next()
-        .context("target DNS returned no addresses")?;
+        let (target, dns) = self.direct_target(target).await?;
+        let dest = crate::platform::resolve(target, dns, &self.config.egress_interface)
+            .await?
+            .into_iter()
+            .next()
+            .context("target DNS returned no addresses")?;
         let socket = crate::platform::udp_socket(dest, &self.config.egress_interface).await?;
         let (tx, mut outgoing) = mpsc::channel::<Bytes>(256);
         let (incoming, rx) = mpsc::channel(256);
@@ -381,6 +482,16 @@ impl Engine {
         tokio::time::timeout(Duration::from_secs(15), remote.ip(mtu))
             .await
             .context("VPN IP open timeout")?
+    }
+    #[cfg(test)]
+    pub(crate) fn mark_unhealthy(&self, name: &str) {
+        let mut health = self.health.write().unwrap();
+        let entry = health.entry(name.to_owned()).or_insert(Health {
+            healthy: false,
+            latency_ms: 0,
+            protocol: String::new(),
+        });
+        entry.healthy = false;
     }
     pub fn remember_dns(&self, address: IpAddr, domain: String, ttl: u32) {
         let now = Instant::now();
@@ -427,19 +538,12 @@ impl Engine {
     pub async fn probe_url(&self, name: &str, url: &str) -> Result<Health> {
         let started = Instant::now();
         let uri: http::Uri = url.parse()?;
-        let host = uri.host().context("probe URL has no host")?;
-        let secure = uri.scheme_str() == Some("https");
-        let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-        let target = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        let mut stream = self.tcp_via(name, &target).await?;
-        if secure {
+        let target = crate::config::HttpTarget::from_uri(&uri)?;
+        let mut stream = self.tcp_via(name, &target.address).await?;
+        if uri.scheme_str() == Some("https") {
             let cfg = crate::config::Outbound {
-                address: target.clone(),
-                server_name: host.into(),
+                address: target.address,
+                server_name: target.host,
                 token: String::new(),
                 token_env: String::new(),
                 ca_file: String::new(),
@@ -454,7 +558,7 @@ impl Engine {
                 tokio_rustls::TlsConnector::from(Arc::new(transport::tls(&cfg, b"http/1.1")?));
             stream = Box::new(
                 tls.connect(
-                    rustls::pki_types::ServerName::try_from(host.to_string())?,
+                    rustls::pki_types::ServerName::try_from(cfg.server_name)?,
                     stream,
                 )
                 .await?,
@@ -463,8 +567,11 @@ impl Engine {
         let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
         stream
             .write_all(
-                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
-                    .as_bytes(),
+                format!(
+                    "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    target.authority
+                )
+                .as_bytes(),
             )
             .await?;
         let mut head = Vec::with_capacity(128);

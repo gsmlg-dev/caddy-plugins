@@ -2,7 +2,11 @@ use crate::engine::Engine;
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use hickory_proto::op::{Message, MessageType, ResponseCode};
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -25,7 +29,7 @@ pub async fn udp(engine: Arc<Engine>, socket: UdpSocket) -> Result<()> {
                 let socket = socket.clone();
                 requests.spawn(async move {
                     let _permit = permit;
-                    if let Ok(response) = respond(&engine, &data, false).await {
+                    if let Ok(response) = respond(&engine, &data, false, peer).await {
                         let _ = socket.send_to(&response, peer).await;
                     }
                 });
@@ -41,12 +45,12 @@ pub async fn tcp(engine: Arc<Engine>, listener: TcpListener) -> Result<()> {
     loop {
         tokio::select! {
             request = listener.accept() => {
-                let (stream, _) = request?;
+                let (stream, peer) = request?;
                 let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
                 let engine = engine.clone();
                 requests.spawn(async move {
                     let _permit = permit;
-                    let _ = tcp_connection(&engine, stream).await;
+                    let _ = tcp_connection(&engine, stream, peer).await;
                 });
             }
             _ = requests.join_next(), if !requests.is_empty() => {}
@@ -54,7 +58,7 @@ pub async fn tcp(engine: Arc<Engine>, listener: TcpListener) -> Result<()> {
     }
 }
 
-async fn tcp_connection(engine: &Engine, mut stream: TcpStream) -> Result<()> {
+async fn tcp_connection(engine: &Engine, mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
     loop {
         let query = tokio::time::timeout(Duration::from_secs(30), async {
             let n = stream.read_u16().await? as usize;
@@ -67,14 +71,14 @@ async fn tcp_connection(engine: &Engine, mut stream: TcpStream) -> Result<()> {
         })
         .await
         .context("DNS connection idle timeout")??;
-        let response = respond(engine, &query, true).await?;
+        let response = respond(engine, &query, true, peer).await?;
         stream.write_u16(response.len().try_into()?).await?;
         stream.write_all(&response).await?;
     }
 }
 
-async fn respond(engine: &Engine, data: &[u8], tcp: bool) -> Result<Vec<u8>> {
-    match tokio::time::timeout(Duration::from_secs(10), exchange(engine, data, tcp)).await {
+async fn respond(engine: &Engine, data: &[u8], tcp: bool, peer: SocketAddr) -> Result<Vec<u8>> {
+    match tokio::time::timeout(Duration::from_secs(10), exchange(engine, data, tcp, peer)).await {
         Ok(Ok(response)) => Ok(response),
         _ => {
             let mut response = Message::from_vec(data)?;
@@ -89,7 +93,7 @@ async fn respond(engine: &Engine, data: &[u8], tcp: bool) -> Result<Vec<u8>> {
     }
 }
 
-async fn exchange(engine: &Engine, data: &[u8], tcp: bool) -> Result<Vec<u8>> {
+async fn exchange(engine: &Engine, data: &[u8], tcp: bool, peer: SocketAddr) -> Result<Vec<u8>> {
     let query = Message::from_vec(data)?;
     if query.message_type() != MessageType::Query {
         bail!("DNS request is not a query");
@@ -103,6 +107,8 @@ async fn exchange(engine: &Engine, data: &[u8], tcp: bool) -> Result<Vec<u8>> {
         if tcp { "tcp" } else { "udp" },
         "dns",
     )?;
+    meta.src_ip = peer.ip().to_canonical().to_string();
+    meta.src_port = peer.port();
     meta.domain = question
         .name()
         .to_utf8()

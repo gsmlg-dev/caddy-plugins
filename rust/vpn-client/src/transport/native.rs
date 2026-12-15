@@ -1,12 +1,12 @@
 use super::*;
 use std::{collections::HashMap, net::SocketAddr, sync::Mutex, time::Duration};
 
-struct IPConnectionGuard(Option<quinn::Connection>);
-impl Drop for IPConnectionGuard {
+// Context zero cannot be reused after IP Open, even on cancellation or
+// ambiguous failure. A new IP association must get a fresh QUIC connection.
+struct IpConnection(quinn::Connection);
+impl Drop for IpConnection {
     fn drop(&mut self) {
-        if let Some(connection) = &self.0 {
-            connection.close(0u32.into(), b"IP association ended");
-        }
+        self.0.close(0u32.into(), b"IP association ended");
     }
 }
 
@@ -107,10 +107,11 @@ impl Native {
         if mode == "ip" && self.connection.max_datagram_size().unwrap_or(0) < 1281 {
             bail!("QUIC DATAGRAM payload cannot carry the 1280 byte IP profile");
         }
+        let is_ip = mode == "ip";
+        let ip_connection = is_ip.then(|| IpConnection(self.connection.clone()));
         let (send, mut receive, info) = self.open(mode, target, mtu, offer).await?;
         let discovery = discovery_selection(offer, &info)?;
         let context = info.context_id;
-        let is_ip = mode == "ip";
         if (mode == "ip" && context != 0) || (mode == "udp" && context == 0) {
             bail!("server returned invalid association context");
         }
@@ -133,13 +134,8 @@ impl Native {
         let (control_send, mut control_out) = mpsc::channel::<Bytes>(64);
         let (control_in, control_receive) = mpsc::channel(64);
         let (closed, mut close) = tokio::sync::oneshot::channel::<()>();
-        let ip_connection = if is_ip {
-            Some(self.connection.clone())
-        } else {
-            None
-        };
         let reader = tokio::spawn(async move {
-            let _ip_connection = IPConnectionGuard(ip_connection);
+            let _ip_connection = ip_connection;
             let _guard = guard;
             let _closed = closed;
             while let Ok((kind, payload)) = read_capsule(&mut receive).await {

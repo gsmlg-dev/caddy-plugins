@@ -71,6 +71,11 @@ async fn resolve_hosts(config: &mut Config) -> Result<BTreeSet<IpAddr>> {
 /// Resolve before installing routes; pin outer VPN connections to numeric hosts.
 /// Host bypasses belong to this guard and never replace existing routes.
 pub async fn prepare(config: &mut Config) -> Result<RouteGuard> {
+    // Proxy sockets resolve only the selected node. A TUN, including one
+    // configured by the operator, still needs numeric outer endpoints.
+    if config.tun.is_none() {
+        return Ok(RouteGuard::default());
+    }
     let addresses = resolve_hosts(config).await?;
     let configure = config.tun.as_ref().is_some_and(|t| t.configure);
     if !configure {
@@ -385,6 +390,40 @@ mod tests {
         config.dns_upstream = "[2001:db8::1]:53".into();
         config.dns_outbound = "direct".into();
         assert_eq!(resolve_hosts(&mut config).await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn proxy_preparation_does_not_resolve_unused_endpoints_or_dns() {
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "outbounds": {"unused": {"address":"[invalid]:443", "server_name":"vpn.test", "token":"test"}},
+            "default_outbound":"direct",
+            "dns_upstream":"[invalid]:53"
+        }))
+        .unwrap();
+        config.validate().unwrap();
+        let before = serde_json::to_value(&config).unwrap();
+        let guard = prepare(&mut config)
+            .await
+            .expect("proxy startup must not resolve unused hosts");
+        assert!(guard.undo.is_empty());
+        assert_eq!(serde_json::to_value(&config).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn operator_managed_tun_still_pins_endpoints_and_dns() {
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "outbounds": {"edge": {"address":"localhost:443", "server_name":"vpn.test", "token":"test"}},
+            "default_outbound":"edge", "dns_upstream":"localhost:53",
+            "tun":{"name":"vpn0", "configure":false}
+        })).unwrap();
+        let guard = prepare(&mut config).await.unwrap();
+        assert!(guard.undo.is_empty());
+        let endpoint: SocketAddr = config.outbounds["edge"].address.parse().unwrap();
+        let resolver: SocketAddr = config.dns_upstream.parse().unwrap();
+        assert!(endpoint.ip().is_loopback());
+        assert_eq!(endpoint.port(), 443);
+        assert!(resolver.ip().is_loopback());
+        assert_eq!(resolver.port(), 53);
     }
 
     #[test]

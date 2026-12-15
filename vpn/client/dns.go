@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
+	"github.com/miekg/dns"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -147,7 +148,7 @@ func (c *Client) startDNS() error {
 			case limit <- struct{}{}:
 				go func(query []byte, peer net.Addr) {
 					defer func() { <-limit }()
-					response, err := c.exchangeDNS(c.ctx, "udp", query)
+					response, err := c.exchangeDNS(c.ctx, "udp", query, peer.(*net.UDPAddr).AddrPort())
 					if err == nil {
 						_, _ = udp.WriteTo(response, peer)
 					}
@@ -183,7 +184,7 @@ func (c *Client) startDNS() error {
 						if _, err := io.ReadFull(conn, query); err != nil {
 							return
 						}
-						response, err := c.exchangeDNS(c.ctx, "tcp", query)
+						response, err := c.exchangeDNS(c.ctx, "tcp", query, conn.RemoteAddr().(*net.TCPAddr).AddrPort())
 						if err != nil {
 							return
 						}
@@ -202,14 +203,14 @@ func (c *Client) startDNS() error {
 	return nil
 }
 
-func (c *Client) exchangeDNS(parent context.Context, network string, raw []byte) ([]byte, error) {
+func (c *Client) exchangeDNS(parent context.Context, network string, raw []byte, peer netip.AddrPort) ([]byte, error) {
 	var query dnsmessage.Message
 	if err := query.Unpack(raw); err != nil || query.Header.Response || len(query.Questions) != 1 {
 		return nil, errors.New("invalid DNS question")
 	}
 	outbound := c.cfg.DNSOutbound
 	if outbound == "" {
-		meta, err := c.metadata(network, c.cfg.DNSUpstream, "dns")
+		meta, err := c.metadata(network, c.cfg.DNSUpstream, "dns", peer)
 		if err != nil {
 			return dnsFailure(query), nil
 		}
@@ -220,12 +221,15 @@ func (c *Client) exchangeDNS(parent context.Context, network string, raw []byte)
 	if err != nil {
 		return dnsFailure(query), nil
 	}
-	// Keep UDP responses within the default DATAGRAM MTU. Retry a
-	// truncated response over TCP on the same chosen egress.
+	// The client's receive capacity is independent of the upstream DATAGRAM
+	// limit. A TCP retry can yield more than either of them.
+	udpSize := dns.MinMsgSize
 	if network == "udp" {
 		for i := range query.Additionals {
-			if query.Additionals[i].Header.Type == dnsmessage.TypeOPT && uint16(query.Additionals[i].Header.Class) > 1232 {
-				query.Additionals[i].Header.Class = dnsmessage.Class(1232)
+			h := &query.Additionals[i].Header
+			if h.Type == dnsmessage.TypeOPT {
+				udpSize = min(65507, max(dns.MinMsgSize, int(h.Class)))
+				h.Class = min(h.Class, 1232)
 			}
 		}
 	}
@@ -282,15 +286,42 @@ func (c *Client) exchangeDNS(parent context.Context, network string, raw []byte)
 		}
 	}
 	c.rememberDNS(query, answer)
+	if network == "udp" && len(response) > udpSize {
+		return truncateDNS(response, answer, udpSize)
+	}
 	return response, nil
+}
+
+func truncateDNS(wire []byte, answer dnsmessage.Message, limit int) ([]byte, error) {
+	// Rebuild counts and compression pointers at whole-record boundaries.
+	// Truncate reserves space for EDNS and keeps records in section order.
+	var msg dns.Msg
+	if err := msg.Unpack(wire); err == nil {
+		msg.Truncate(limit)
+		msg.Truncated = true
+		if packed, err := msg.Pack(); err == nil && len(packed) <= limit {
+			return packed, nil
+		}
+	}
+	// An oversized OPT or a signed message can prevent normal truncation.
+	// The validated single question always fits the minimum UDP size.
+	reply := dnsmessage.Message{Header: answer.Header, Questions: answer.Questions}
+	reply.Truncated = true
+	for _, r := range answer.Additionals {
+		if r.Header.Type == dnsmessage.TypeOPT {
+			r.Body = &dnsmessage.OPTResource{}
+			reply.Additionals = []dnsmessage.Resource{r}
+			break
+		}
+	}
+	return reply.Pack()
 }
 
 // Each configured transport may consume its dial timeout before the next
 // attempt. Allow another interval for the authenticated open, then the DNS
 // response timeout. Direct connections keep the original five-second budget.
 func (c *Client) dnsExchangeContext(parent context.Context, name string) (context.Context, context.CancelFunc) {
-	r := c.cfg.Outbounds[name]
-	setup := time.Duration(len(r.Protocols)+1) * time.Duration(r.DialTimeoutMS) * time.Millisecond
+	setup := c.cfg.Outbounds[name].setupTimeout()
 	return context.WithTimeout(parent, setup+dnsResponseTimeout)
 }
 

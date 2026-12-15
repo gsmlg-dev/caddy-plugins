@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -20,21 +21,24 @@ type localProxyDialer struct {
 	mu       sync.Mutex
 	inbounds []string
 	targets  []string
+	peers    []netip.AddrPort
 	sessions chan *localProxyPacket
 }
 
-func (d *localProxyDialer) DialContext(ctx context.Context, network, target, inbound string) (net.Conn, error) {
+func (d *localProxyDialer) dialContextFrom(ctx context.Context, network, target, inbound string, peer netip.AddrPort) (net.Conn, error) {
 	d.mu.Lock()
 	d.inbounds = append(d.inbounds, inbound)
 	d.targets = append(d.targets, target)
+	d.peers = append(d.peers, peer)
 	d.mu.Unlock()
 	return (&net.Dialer{}).DialContext(ctx, network, target)
 }
 
-func (d *localProxyDialer) DialUDP(ctx context.Context, target, inbound string) (PacketSession, error) {
+func (d *localProxyDialer) dialUDPFrom(ctx context.Context, target, inbound string, peer netip.AddrPort) (PacketSession, error) {
 	d.mu.Lock()
 	d.inbounds = append(d.inbounds, inbound)
 	d.targets = append(d.targets, target)
+	d.peers = append(d.peers, peer)
 	d.mu.Unlock()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "udp", target)
 	if err != nil {
@@ -45,6 +49,20 @@ func (d *localProxyDialer) DialUDP(ctx context.Context, target, inbound string) 
 		d.sessions <- s
 	}
 	return s, nil
+}
+
+func (d *localProxyDialer) checkPeers(t *testing.T, addr net.Addr, count int) {
+	t.Helper()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.peers) != count {
+		t.Fatalf("routed %d connections, want %d", len(d.peers), count)
+	}
+	for _, peer := range d.peers {
+		if peer.String() != addr.String() {
+			t.Errorf("peer = %s, want actual socket %s", peer, addr)
+		}
+	}
 }
 
 type localProxyPacket struct {
@@ -176,6 +194,7 @@ func TestSOCKSConnectPreservesPipelinedDataAndHalfClose(t *testing.T) {
 	if err != nil || string(data) != "ack:pipelined" {
 		t.Fatalf("half-close response: %q %v", data, err)
 	}
+	dialer.checkPeers(t, conn.LocalAddr(), 1)
 	dialer.mu.Lock()
 	defer dialer.mu.Unlock()
 	if len(dialer.inbounds) != 1 || dialer.inbounds[0] != "socks" || dialer.targets[0] != target {
@@ -204,6 +223,7 @@ func TestHTTPConnectPreservesBufferedBytesAndHalfClose(t *testing.T) {
 	if err != nil || string(data) != "ack:pipelined" {
 		t.Fatalf("CONNECT half-close: %q %v", data, err)
 	}
+	dialer.checkPeers(t, conn.LocalAddr(), 1)
 	dialer.mu.Lock()
 	defer dialer.mu.Unlock()
 	if len(dialer.inbounds) != 1 || dialer.inbounds[0] != "http" {
@@ -258,6 +278,7 @@ func TestHTTPForwardEvaluatesEachRequestAndStripsProxyHeaders(t *testing.T) {
 			t.Fatalf("hop-by-hop credential leaked: %+v", headers)
 		}
 	}
+	dialer.checkPeers(t, conn.LocalAddr(), 2)
 	dialer.mu.Lock()
 	defer dialer.mu.Unlock()
 	if len(dialer.inbounds) != 2 || dialer.inbounds[0] != "http" || dialer.inbounds[1] != "http" {
@@ -306,6 +327,7 @@ func TestSOCKSUDPAssociationPinsEndpointAndClosesWithControl(t *testing.T) {
 			t.Fatalf("UDP association message: %x %v", buffer[:n], err)
 		}
 	}
+	dialer.checkPeers(t, client.LocalAddr(), 1)
 	var session *localProxyPacket
 	select {
 	case session = <-dialer.sessions:

@@ -13,19 +13,86 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-type nativeSession struct {
-	engine       *Engine
-	conn         *quic.Conn
-	mu           sync.Mutex
-	identity     string
-	associations map[uint64]*association
-	nextID       uint64
-	workers      sync.WaitGroup
+const (
+	nativeAuthenticationTimeout = 10 * time.Second
+	maxPendingNativeConnections = 32
+)
+
+// nativeAuthentication owns the pending quota until authentication, expiry or
+// connection close. A single state transition decides whether expiry may close
+// the connection, even when a stopped timer's callback is already running.
+type nativeAuthentication struct {
+	mu            sync.Mutex
+	authenticated bool
+	finished      bool
+	timer         *time.Timer
+	deadline      time.Time
+	onExpired     func()
+	release       func()
 }
 
-func (e *Engine) serveNative(conn *quic.Conn) {
-	s := &nativeSession{engine: e, conn: conn, associations: make(map[uint64]*association), nextID: 1}
-	go s.receiveDatagrams()
+func newNativeAuthentication(deadline time.Time, onExpired, release func()) *nativeAuthentication {
+	a := &nativeAuthentication{deadline: deadline, onExpired: onExpired, release: sync.OnceFunc(release)}
+	a.timer = time.AfterFunc(time.Until(deadline), a.expire)
+	return a
+}
+
+func (a *nativeAuthentication) authenticate() bool {
+	a.mu.Lock()
+	if a.finished {
+		a.mu.Unlock()
+		return false
+	}
+	if !a.authenticated && !time.Now().Before(a.deadline) {
+		a.finished = true
+		a.timer.Stop()
+		a.mu.Unlock()
+		a.release()
+		a.onExpired()
+		return false
+	}
+	a.authenticated = true
+	a.timer.Stop()
+	a.mu.Unlock()
+	a.release()
+	return true
+}
+
+func (a *nativeAuthentication) expire() {
+	a.mu.Lock()
+	if a.finished || a.authenticated {
+		a.mu.Unlock()
+		return
+	}
+	a.finished = true
+	a.mu.Unlock()
+	a.release()
+	a.onExpired()
+}
+
+func (a *nativeAuthentication) close() {
+	a.mu.Lock()
+	a.finished = true
+	a.timer.Stop()
+	a.mu.Unlock()
+	a.release()
+}
+
+type nativeSession struct {
+	engine         *Engine
+	conn           *quic.Conn
+	mu             sync.Mutex
+	identity       string
+	associations   map[uint64]*association
+	nextID         uint64
+	workers        sync.WaitGroup
+	authentication *nativeAuthentication
+}
+
+func (e *Engine) serveNative(conn *quic.Conn, authentication *nativeAuthentication) {
+	s := &nativeSession{engine: e, conn: conn, associations: make(map[uint64]*association), nextID: 1, authentication: authentication}
+	s.workers.Add(1)
+	go func() { defer s.workers.Done(); s.receiveDatagrams() }()
 	limit := make(chan struct{}, 256)
 	var acceptErr error
 acceptLoop:
@@ -101,6 +168,9 @@ func (s *nativeSession) handleStream(stream *quic.Stream) {
 	}
 	s.identity = i.name
 	s.mu.Unlock()
+	if !s.authentication.authenticate() {
+		return
+	}
 	if open.Mode == "tcp" {
 		conn, release, err := s.engine.dialTCP(s.conn.Context(), i, open.Target)
 		if err != nil {

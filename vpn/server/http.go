@@ -158,19 +158,35 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer a.end("transport_error")
-	// A lease withdrawal or takeover must also interrupt flow-controlled
-	// writes while the transport itself remains alive.
-	watchDone := make(chan struct{})
-	watchStop := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		select {
-		case <-a.done:
-			_ = http.NewResponseController(w).SetWriteDeadline(time.Now())
-		case <-watchStop:
+	// A replacement IP session can retire this association independently of
+	// the HTTP request, even before the first configuration write completes.
+	ctx, cancel := a.ctx, a.cancel
+	var workers sync.WaitGroup
+	waitDiscovery := func() {}
+	packetDeadlineDone := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(packetDeadlineDone)
+		// Packet upload EOF ends the whole association. Interrupt both
+		// directions before waiting for any flow-controlled output to finish.
+		controller := http.NewResponseController(w)
+		_ = controller.SetWriteDeadline(time.Now())
+		_ = controller.SetReadDeadline(time.Now())
+		_ = a.end(hooks.Reason(context.Cause(ctx)))
+		_ = r.Body.Close()
+	})
+	defer func() {
+		cancel()
+		if !stop() {
+			<-packetDeadlineDone
+		}
+		workers.Wait()
+		waitDiscovery()
+		if hs != nil {
+			hs.CancelRead(0)
+			_ = hs.Close()
 		}
 	}()
-	defer func() { close(watchStop); <-watchDone }()
+
 	a.reply.ContextID = 0
 	encoded, err := protocol.EncodeConfig(a.reply)
 	if err != nil {
@@ -185,54 +201,18 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		w.Header().Set("X-VPN-Datagrams", "off")
 	}
-	w.WriteHeader(http.StatusOK)
-	var reader io.ReadCloser = r.Body
-	var writer io.Writer = &flushWriter{w: w}
-	if r.ProtoMajor == 3 {
-		if h, ok := unwrap(w).(http3.HTTPStreamer); ok {
-			hs = h.HTTPStream()
-			reader = hs
-			writer = hs
-			defer hs.Close()
-			defer hs.CancelRead(0)
-		}
-	}
-	if hs == nil {
-		if err = http.NewResponseController(w).Flush(); err != nil {
-			return
-		}
-	}
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	defer reader.Close()
-	stop := context.AfterFunc(ctx, func() {
-		_ = a.end(hooks.Reason(context.Cause(ctx)))
-		_ = reader.Close()
-		if hs != nil {
-			hs.CancelRead(0)
-		}
-	})
-	defer stop()
-	var writeMu sync.Mutex
-	writeCapsule := func(typ uint64, p []byte) error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		return protocol.WriteCapsule(writer, typ, p)
-	}
-	if mode == "ip" {
-		if err = sendIPConfiguration(writeCapsule, a.reply); err != nil {
-			return
-		}
-	}
-	a.ready("h"+strconv.Itoa(r.ProtoMajor), r.RemoteAddr)
-	waitDiscovery := a.sendDiscovery(ctx, cancel, writeCapsule)
-	inboundDone := make(chan struct{})
+
+	// Read uploads before writing even the response headers or initial IP
+	// configuration. Queue control replies so a blocked configuration write
+	// cannot prevent detecting upload EOF, and preserve configuration order.
+	addressRequests := make(chan []byte, 16)
+	workers.Add(1)
 	go func() {
-		defer close(inboundDone)
+		defer workers.Done()
 		defer cancel()
 		requestIDs := make(map[uint64]bool)
 		for {
-			capsule, err := protocol.ReadCapsule(reader)
+			capsule, err := protocol.ReadCapsule(r.Body)
 			if err != nil {
 				_ = a.end(hooks.Reason(err))
 				return
@@ -249,8 +229,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			case protocol.CapsuleAddressRequest:
 				if mode == "ip" {
-					requests, decodeErr := protocol.DecodeAddresses(capsule.Data)
-					if decodeErr != nil {
+					requests, err := protocol.DecodeAddresses(capsule.Data)
+					if err != nil {
 						return
 					}
 					for _, request := range requests {
@@ -259,15 +239,61 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						}
 						requestIDs[request.RequestID] = true
 					}
-					if err = respondAddressRequest(writeCapsule, a.reply, capsule.Data); err != nil {
+					select {
+					case addressRequests <- capsule.Data:
+					default:
 						return
 					}
 				}
 			}
 		}
 	}()
-	if useDatagrams && hs != nil {
+	w.WriteHeader(http.StatusOK)
+	var writer io.Writer = &flushWriter{w: w}
+	if r.ProtoMajor == 3 {
+		if h, ok := unwrap(w).(http3.HTTPStreamer); ok {
+			hs = h.HTTPStream()
+			writer = hs
+		}
+	}
+	if hs == nil {
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			return
+		}
+	}
+	var writeMu sync.Mutex
+	writeCapsule := func(typ uint64, p []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return protocol.WriteCapsule(writer, typ, p)
+	}
+	if mode == "ip" {
+		if err = sendIPConfiguration(writeCapsule, a.reply); err != nil {
+			return
+		}
+		workers.Add(1)
 		go func() {
+			defer workers.Done()
+			defer cancel()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case data := <-addressRequests:
+					if err := respondAddressRequest(writeCapsule, a.reply, data); err != nil {
+						return
+					}
+				}
+			}
+		}()
+	}
+	a.ready("h"+strconv.Itoa(r.ProtoMajor), r.RemoteAddr)
+	waitDiscovery = a.sendDiscovery(ctx, cancel, writeCapsule)
+	if useDatagrams && hs != nil {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			defer cancel()
 			for {
 				data, err := hs.ReceiveDatagram(ctx)
 				if err != nil {
@@ -305,13 +331,6 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	cancel()
-	_ = reader.Close()
-	if hs != nil {
-		hs.CancelRead(0)
-	}
-	<-inboundDone
-	waitDiscovery()
 }
 
 type flushWriter struct{ w http.ResponseWriter }

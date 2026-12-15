@@ -313,6 +313,39 @@ impl Config {
     }
 }
 
+/// Socket targets always include a port. HTTP preserves the URI authority,
+/// including explicit ports, whereas TLS verifies the bare DNS or IP name.
+pub(crate) struct HttpTarget<'a> {
+    pub address: String,
+    pub authority: &'a str,
+    pub host: String,
+}
+
+impl<'a> HttpTarget<'a> {
+    pub fn from_uri(uri: &'a http::Uri) -> Result<Self> {
+        let authority = uri.authority().context("HTTP authority missing")?.as_str();
+        let host = uri.host().context("HTTP host missing")?;
+        // http::Uri::host() already includes the brackets around IPv6.
+        if authority.contains('@') || (authority != host && uri.port_u16().is_none()) {
+            bail!("invalid HTTP authority");
+        }
+        let port = uri
+            .port_u16()
+            .unwrap_or(if uri.scheme_str() == Some("https") {
+                443
+            } else {
+                80
+            });
+        let address = format!("{host}:{port}");
+        let (host, _) = split_host_port(&address)?;
+        Ok(Self {
+            address,
+            authority,
+            host,
+        })
+    }
+}
+
 pub fn split_host_port(value: &str) -> Result<(String, u16)> {
     if let Ok(addr) = value.parse::<SocketAddr>() {
         return Ok((addr.ip().to_string(), addr.port()));
@@ -356,6 +389,51 @@ mod tests {
                 configure: false,
             });
             config.validate().unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod http_target_tests {
+    use super::HttpTarget;
+    use rustls::pki_types::ServerName;
+
+    #[test]
+    fn http_authority_socket_and_tls_names() {
+        for (url, address, authority, bare) in [
+            ("http://[::1]/", "[::1]:80", "[::1]", "::1"),
+            ("http://[::1]:8080/", "[::1]:8080", "[::1]:8080", "::1"),
+            (
+                "https://[2001:db8::1]/",
+                "[2001:db8::1]:443",
+                "[2001:db8::1]",
+                "2001:db8::1",
+            ),
+            ("https://[::1]:8443/", "[::1]:8443", "[::1]:8443", "::1"),
+            (
+                "http://127.0.0.1:80/",
+                "127.0.0.1:80",
+                "127.0.0.1:80",
+                "127.0.0.1",
+            ),
+            ("https://vpn.test/", "vpn.test:443", "vpn.test", "vpn.test"),
+            (
+                "https://vpn.test:8443/",
+                "vpn.test:8443",
+                "vpn.test:8443",
+                "vpn.test",
+            ),
+        ] {
+            let uri = url.parse().unwrap();
+            let target = HttpTarget::from_uri(&uri).unwrap();
+            assert_eq!(target.address, address);
+            assert_eq!(target.authority, authority);
+            assert_eq!(target.host, bare);
+            let tls_name = ServerName::try_from(target.host).unwrap();
+            assert_eq!(
+                matches!(tls_name, ServerName::IpAddress(_)),
+                bare.parse::<std::net::IpAddr>().is_ok()
+            );
         }
     }
 }

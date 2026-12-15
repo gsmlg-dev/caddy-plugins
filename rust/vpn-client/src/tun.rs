@@ -1,10 +1,13 @@
-use crate::{engine::Engine, transport::PacketTunnel};
+use crate::{
+    engine::Engine,
+    transport::{PacketTunnel, Remote},
+};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use gsmlg_vpn_protocol::{Flow, Reply, parse_ip, rewrite_addresses};
 use gsmlg_vpn_rules::Metadata;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::IpAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -207,6 +210,422 @@ enum Incoming {
     Closed(String, u64),
 }
 
+const MAX_PENDING_CONNECTIONS: usize = 16;
+const MAX_PENDING_PER_OUTBOUND: usize = 64;
+const MAX_PENDING_PACKETS: usize = 512;
+const PENDING_PACKET_LIFETIME: Duration = Duration::from_secs(30);
+const MAX_SELECTION_WAIT: Duration = Duration::from_secs(30);
+const ASSOCIATION_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WaitingFor {
+    Selection(String, u64),
+    Association(String, u64),
+}
+struct QueuedPacket {
+    flow: Flow,
+    packet: Bytes,
+    expires: Instant,
+}
+struct PendingConnection {
+    id: u64,
+    packets: VecDeque<QueuedPacket>,
+    task: tokio::task::AbortHandle,
+}
+enum ConnectionResult {
+    Selected {
+        action: String,
+        id: u64,
+        result: Result<(String, Option<Arc<dyn Remote>>)>,
+    },
+    Opened {
+        name: String,
+        id: u64,
+        result: Result<PacketTunnel>,
+    },
+}
+struct PendingConnections {
+    selections: HashMap<String, PendingConnection>,
+    associations: HashMap<String, PendingConnection>,
+    waiting: HashMap<Flow, WaitingFor>,
+    retry_after: HashMap<String, Instant>,
+    queued: usize,
+    next_id: u64,
+    tasks: JoinSet<ConnectionResult>,
+    association_timeout: Duration,
+}
+impl Default for PendingConnections {
+    fn default() -> Self {
+        Self {
+            selections: HashMap::new(),
+            associations: HashMap::new(),
+            waiting: HashMap::new(),
+            retry_after: HashMap::new(),
+            queued: 0,
+            next_id: 0,
+            tasks: JoinSet::new(),
+            association_timeout: ASSOCIATION_TIMEOUT,
+        }
+    }
+}
+impl PendingConnections {
+    fn push(&mut self, stage: WaitingFor, packet: QueuedPacket) {
+        let pending = match &stage {
+            WaitingFor::Selection(name, id) => {
+                self.selections.get_mut(name).filter(|p| p.id == *id)
+            }
+            WaitingFor::Association(name, id) => {
+                self.associations.get_mut(name).filter(|p| p.id == *id)
+            }
+        };
+        let Some(pending) = pending else { return };
+        // Drop the newest packet when either budget is exhausted. Retransmissions
+        // retain the same pending selection instead of creating more tasks.
+        if self.queued >= MAX_PENDING_PACKETS || pending.packets.len() >= MAX_PENDING_PER_OUTBOUND {
+            return;
+        }
+        self.waiting.insert(packet.flow.clone(), stage);
+        pending.packets.push_back(packet);
+        self.queued += 1;
+    }
+    fn select(&mut self, engine: &Arc<Engine>, action: String, packet: QueuedPacket) {
+        if let Some(stage) = self.waiting.get(&packet.flow).cloned() {
+            self.push(stage, packet);
+            return;
+        }
+        if let Some(pending) = self.selections.get(&action) {
+            self.push(WaitingFor::Selection(action, pending.id), packet);
+            return;
+        }
+        if self.tasks.len() >= MAX_PENDING_CONNECTIONS
+            || self.queued >= MAX_PENDING_PACKETS
+            || self
+                .retry_after
+                .get(&action)
+                .is_some_and(|retry| *retry > Instant::now())
+        {
+            return;
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let engine = engine.clone();
+        let selected = action.clone();
+        let budget = engine
+            .candidates(&action)
+            .iter()
+            .filter_map(|name| engine.config.outbounds.get(name))
+            .fold(Duration::ZERO, |budget, config| {
+                budget.saturating_add(
+                    config
+                        .timeout()
+                        .saturating_mul(config.protocols.len() as u32),
+                )
+            })
+            .min(MAX_SELECTION_WAIT)
+            .max(Duration::from_millis(1));
+        let task = self.tasks.spawn(async move {
+            let result = tokio::time::timeout(budget, engine.select_ip(&selected))
+                .await
+                .context("TUN outbound selection timeout")
+                .and_then(|result| result);
+            ConnectionResult::Selected {
+                action: selected,
+                id,
+                result,
+            }
+        });
+        self.selections.insert(
+            action.clone(),
+            PendingConnection {
+                id,
+                packets: VecDeque::new(),
+                task,
+            },
+        );
+        self.push(WaitingFor::Selection(action, id), packet);
+    }
+    fn associate(
+        &mut self,
+        engine: &Arc<Engine>,
+        name: String,
+        remote: Arc<dyn Remote>,
+        packet: QueuedPacket,
+    ) {
+        if let Some(pending) = self.associations.get(&name) {
+            self.push(WaitingFor::Association(name, pending.id), packet);
+            return;
+        }
+        if self.tasks.len() >= MAX_PENDING_CONNECTIONS
+            || self.queued >= MAX_PENDING_PACKETS
+            || self
+                .retry_after
+                .get(&name)
+                .is_some_and(|retry| *retry > Instant::now())
+        {
+            return;
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let selected = name.clone();
+        let engine = engine.clone();
+        let timeout = self.association_timeout;
+        let task = self.tasks.spawn(async move {
+            // Once IP Open has started, its queued packets are never replayed
+            // through another transport or a fallback/DIRECT candidate.
+            let result = tokio::time::timeout(timeout, open_ip(&engine, &selected, &*remote, 1280))
+                .await
+                .context("TUN IP association timeout")
+                .and_then(|result| result);
+            ConnectionResult::Opened {
+                name: selected,
+                id,
+                result,
+            }
+        });
+        self.associations.insert(
+            name.clone(),
+            PendingConnection {
+                id,
+                packets: VecDeque::new(),
+                task,
+            },
+        );
+        self.push(WaitingFor::Association(name, id), packet);
+    }
+    fn take(&mut self, stage: &WaitingFor) -> Option<VecDeque<QueuedPacket>> {
+        let (name, id, pending) = match stage {
+            WaitingFor::Selection(name, id) => (name, id, &mut self.selections),
+            WaitingFor::Association(name, id) => (name, id, &mut self.associations),
+        };
+        if pending.get(name).is_none_or(|pending| pending.id != *id) {
+            return None;
+        }
+        let pending = pending.remove(name).unwrap();
+        self.queued -= pending.packets.len();
+        for packet in &pending.packets {
+            if self.waiting.get(&packet.flow) == Some(stage) {
+                self.waiting.remove(&packet.flow);
+            }
+        }
+        Some(pending.packets)
+    }
+    fn expire(&mut self, now: Instant) {
+        self.retry_after.retain(|_, retry| *retry > now);
+        for (association, pending) in [
+            (false, &mut self.selections),
+            (true, &mut self.associations),
+        ] {
+            pending.retain(|name, pending| {
+                let stage = if association {
+                    WaitingFor::Association(name.clone(), pending.id)
+                } else {
+                    WaitingFor::Selection(name.clone(), pending.id)
+                };
+                let mut expired = Vec::new();
+                pending.packets.retain(|packet| {
+                    if packet.expires > now {
+                        return true;
+                    }
+                    self.queued -= 1;
+                    expired.push(packet.flow.clone());
+                    false
+                });
+                for flow in expired {
+                    if self.waiting.get(&flow) == Some(&stage)
+                        && !pending.packets.iter().any(|packet| packet.flow == flow)
+                    {
+                        self.waiting.remove(&flow);
+                    }
+                }
+                if pending.packets.is_empty() {
+                    pending.task.abort();
+                    return false;
+                }
+                true
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct FlowState {
+    primary_outbound: String,
+    flows: HashMap<Flow, Binding>,
+    reverse: HashMap<(String, Flow), Flow>,
+    pending_dns: PendingDns,
+}
+impl FlowState {
+    fn send(
+        &mut self,
+        sessions: &HashMap<String, Session>,
+        name: &str,
+        packet: &[u8],
+        now: Instant,
+    ) {
+        let Ok(parsed) = parse_ip(packet) else { return };
+        let key = parsed.flow.clone();
+        if !self.flows.contains_key(&key) {
+            if self.flows.len() >= 8192 {
+                expire_flows(&mut self.flows, &mut self.reverse, now);
+                if self.flows.len() >= 8192 {
+                    return;
+                }
+            }
+            let Some(session) = sessions
+                .get(name)
+                .filter(|session| !session.send.is_closed())
+            else {
+                return;
+            };
+            // Retired primary IPv4 packets cannot acquire a new flow mapping
+            // after DHCP changes the local device address.
+            if name == self.primary_outbound
+                && key.src.is_ipv4()
+                && session.lease_ipv4.is_some_and(|lease| lease != key.src)
+            {
+                return;
+            }
+            let source = if name == "direct" {
+                key.src
+            } else {
+                let Ok(source) = assigned_source(&session.addresses, key.src) else {
+                    return;
+                };
+                source
+            };
+            let reverse = Flow {
+                src: key.dst,
+                dst: source,
+                src_port: key.dst_port,
+                dst_port: key.src_port,
+                protocol: key.protocol,
+            };
+            if self
+                .reverse
+                .contains_key(&(name.to_owned(), reverse.clone()))
+            {
+                return;
+            }
+            self.reverse
+                .insert((name.to_owned(), reverse.clone()), key.clone());
+            self.flows.insert(
+                key.clone(),
+                Binding {
+                    outbound: name.to_owned(),
+                    source,
+                    reverse,
+                    last: now,
+                },
+            );
+        }
+        let binding = self.flows.get_mut(&key).unwrap();
+        // A completion from a pending job cannot move a flow that was bound
+        // while that job was running.
+        if binding.outbound != name {
+            return;
+        }
+        binding.last = now;
+        let Ok(packet) = rewrite_addresses(packet, Some(binding.source), None) else {
+            return;
+        };
+        let query = if key.protocol == 17 && key.dst_port == 53 {
+            dns_message(&packet, &parsed)
+        } else {
+            None
+        };
+        if let Some(session) = sessions.get(name)
+            && session.send.try_send(Bytes::from(packet)).is_ok()
+            && let Some(query) = query
+        {
+            self.pending_dns.record(key, &query, now);
+        }
+    }
+    fn receive(
+        &mut self,
+        engine: &Engine,
+        sessions: &HashMap<String, Session>,
+        name: &str,
+        generation: u64,
+        packet: &[u8],
+        now: Instant,
+    ) -> Option<Vec<u8>> {
+        if sessions
+            .get(name)
+            .is_none_or(|session| session.generation != generation)
+            || packet.len() > 1280
+        {
+            return None;
+        }
+        let parsed = parse_ip(packet).ok()?;
+        if parsed.fragmented {
+            return None;
+        }
+        let key = match gsmlg_vpn_protocol::icmp_quoted_packet(packet) {
+            Ok(Some(quoted)) => Flow {
+                src: quoted.flow.dst,
+                dst: quoted.flow.src,
+                src_port: quoted.flow.dst_port,
+                dst_port: quoted.flow.src_port,
+                protocol: quoted.flow.protocol,
+            },
+            Ok(None) => parsed.flow.clone(),
+            Err(_) => return None,
+        };
+        let original = match self.reverse.get(&(name.to_owned(), key)) {
+            Some(original) => original,
+            None => {
+                return allow_peer_ping(&engine.config, name, &sessions[name], &parsed, packet)
+                    .then(|| packet.to_vec());
+            }
+        };
+        let binding = self.flows.get_mut(original)?;
+        binding.last = now;
+        let packet = rewrite_addresses(packet, None, Some(original.src)).ok()?;
+        let restored = parse_ip(&packet).ok()?;
+        if restored.flow.protocol == 17
+            && restored.flow.src_port == 53
+            && restored.flow.src == original.dst
+            && restored.flow.dst == original.src
+            && restored.flow.dst_port == original.src_port
+            && let Some(message) = dns_message(&packet, &restored)
+            && self.pending_dns.accept(original, &message, now)
+        {
+            crate::dns::remember_answers(engine, &message);
+        }
+        Some(packet)
+    }
+    fn retire_closed(&mut self, sessions: &mut HashMap<String, Session>, name: &str) {
+        if let Some(generation) = sessions
+            .get(name)
+            .filter(|session| session.send.is_closed())
+            .map(|session| session.generation)
+        {
+            self.close(sessions, name, generation);
+        }
+    }
+    fn close(
+        &mut self,
+        sessions: &mut HashMap<String, Session>,
+        name: &str,
+        generation: u64,
+    ) -> bool {
+        if sessions
+            .get(name)
+            .is_none_or(|session| session.generation != generation)
+        {
+            return false;
+        }
+        sessions.remove(name);
+        self.flows.retain(|_, binding| binding.outbound != name);
+        self.reverse.retain(|(outbound, _), _| outbound != name);
+        self.pending_dns
+            .requests
+            .retain(|(flow, _), _| self.flows.contains_key(flow));
+        true
+    }
+}
+
 /// Route full L3 packets. The device boundary is independent of Linux and Caddy.
 /// Rules choose an outbound once per flow; retransmissions retain that choice.
 pub async fn route(
@@ -262,76 +681,134 @@ async fn route_configured(
             None,
         );
     }
-    let mut flows: HashMap<Flow, Binding> = HashMap::new();
-    let mut reverse: HashMap<(String, Flow), Flow> = HashMap::new();
-    let mut pending_dns = PendingDns::default();
-    let mut expire = tokio::time::interval(Duration::from_secs(30));
+    let mut state = FlowState {
+        primary_outbound: primary_outbound.clone(),
+        ..Default::default()
+    };
+    let mut pending = PendingConnections::default();
+    let mut expire = tokio::time::interval(Duration::from_millis(250));
     expire.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            packet=device.read_packet()=>{
-                let packet=packet?;if packet.len()>1280{tracing::debug!(size=packet.len(),"dropping packet above negotiated TUN MTU");continue;}
-                let Ok(parsed)=parse_ip(&packet)else{continue};if parsed.fragmented{continue;}let key=parsed.flow.clone();let now=Instant::now();
-                if !flows.contains_key(&key){
-                    if flows.len()>=8192{expire_flows(&mut flows,&mut reverse,now);if flows.len()>=8192{continue;}}
-                    let mut meta=Metadata{src_ip:key.src.to_string(),dst_ip:key.dst.to_string(),src_port:key.src_port,dst_port:key.dst_port,network:parsed.network.into(),inbound:"tun".into(),..Default::default()};
-                    meta.domain=engine.domain_for(key.dst,now);
-                    if key.protocol==17&&key.dst_port==53&& let Some(message)=dns_message(&packet,&parsed)&& let Some(question)=message.queries().first(){meta.domain=question.name().to_utf8().trim_end_matches('.').to_ascii_lowercase();}
-                    let decision=engine.policy.decide(&meta);let selection=engine.select_ip(&decision.outbound).await;let Ok((name,remote))=selection else{continue};
-                    if sessions.get(&name).is_some_and(|session|session.send.is_closed()) {
-                        sessions.remove(&name);flows.retain(|_,binding|binding.outbound!=name);reverse.retain(|(outbound,_),_|outbound!=&name);pending_dns.requests.retain(|(flow,_),_|flows.contains_key(flow));
-                    }
-                    if !sessions.contains_key(&name){
-                        let Some(remote)=remote else{continue};
-                        let association=tokio::time::timeout(Duration::from_secs(15),open_ip(&engine,&name,&*remote,1280)).await;
-                        let Ok(Ok(mut tunnel))=association else{continue};
-                        if name==primary_outbound && let Some(previous)=effective.as_ref() {
-                            let next=effective_config(engine.config.tun.as_ref().context("missing TUN configuration")?, &tunnel.info, &engine.config.outbounds[&name])?;
-                            if previous.addresses!=next.addresses || previous.routes!=next.routes || previous.dns!=next.dns {
-                                device.reconfigure(previous,&next).await.context("replace negotiated TUN configuration")?;
-                                effective=Some(next);
-                            }
-                        }
-                        let discovery=start_discovery(&engine,&name,&mut tunnel).await?;
-                        let event=session_events(&engine,&name,&tunnel).await?;
-                        generation+=1;attach(&mut sessions,&mut tasks,&incoming,name.clone(),tunnel,generation,event,discovery);
-                    }
-                    let session=&sessions[&name];
-                    if name==primary_outbound && key.src.is_ipv4() && session.lease_ipv4.is_some_and(|lease|lease!=key.src){continue;}
-                    let source=if name=="direct"{key.src}else{let Ok(source)=assigned_source(&session.addresses,key.src)else{continue};source};
-                    let reverse_key=Flow{src:key.dst,dst:source,src_port:key.dst_port,dst_port:key.src_port,protocol:key.protocol};
-                    if reverse.contains_key(&(name.clone(),reverse_key.clone())){continue;}
-                    reverse.insert((name.clone(),reverse_key.clone()),key.clone());flows.insert(key.clone(),Binding{outbound:name,source,reverse:reverse_key,last:now});
-                }
-                let binding=flows.get_mut(&key).unwrap();binding.last=now;
-                let Ok(packet)=rewrite_addresses(&packet,Some(binding.source),None)else{continue};
-                let query=if key.protocol==17&&key.dst_port==53{dns_message(&packet,&parsed)}else{None};
-                if let Some(session)=sessions.get(&binding.outbound)&& session.send.try_send(Bytes::from(packet)).is_ok()&& let Some(query)=query{pending_dns.record(key,&query,now);}
-            },
-            packet=receive.recv()=>match packet{
-                Some(Incoming::Packet(name,id,packet))=>{
-                    let Some((outbound,session))=sessions.get_key_value(&name).filter(|(_,s)|s.generation==id)else{continue};
-                    if packet.len()>1280{continue;}
-                    let Ok(parsed)=parse_ip(&packet)else{continue};if parsed.fragmented{continue;}
-                    let key=match gsmlg_vpn_protocol::icmp_quoted_packet(&packet){Ok(Some(quoted))=>Flow{src:quoted.flow.dst,dst:quoted.flow.src,src_port:quoted.flow.dst_port,dst_port:quoted.flow.src_port,protocol:quoted.flow.protocol},Ok(None)=>parsed.flow.clone(),Err(_)=>continue};
-                    let Some(original)=reverse.get(&(name,key))else{
-                        if allow_peer_ping(&engine.config, outbound, session, &parsed, &packet){
-                            device.write_packet(&packet).await?;
-                        }
+            packet = device.read_packet() => {
+                let packet = packet?;
+                if packet.len() > 1280 { tracing::debug!(size=packet.len(), "dropping packet above negotiated TUN MTU"); continue; }
+                let Ok(parsed) = parse_ip(&packet) else { continue };
+                if parsed.fragmented { continue; }
+                let key = parsed.flow.clone();
+                let now = Instant::now();
+                if let Some(name) = state.flows.get(&key).map(|binding| binding.outbound.clone()) {
+                    state.retire_closed(&mut sessions, &name);
+                    if sessions.contains_key(&name) {
+                        state.send(&sessions, &name, &packet, now);
                         continue;
-                    };
-                    let Some(binding)=flows.get_mut(original)else{continue};binding.last=Instant::now();
-                    let Ok(packet)=rewrite_addresses(&packet,None,Some(original.src))else{continue};
-                    let Ok(restored)=parse_ip(&packet)else{continue};
-                    if restored.flow.protocol==17&&restored.flow.src_port==53&&restored.flow.src==original.dst&&restored.flow.dst==original.src&&restored.flow.dst_port==original.src_port&& let Some(message)=dns_message(&packet,&restored)&& pending_dns.accept(original,&message,Instant::now()){crate::dns::remember_answers(&engine,&message);}
-                    device.write_packet(&packet).await?;
-                },
-                Some(Incoming::Closed(name,id))=>{
-                    if sessions.get(&name).is_some_and(|s|s.generation==id){sessions.remove(&name);flows.retain(|_,b|b.outbound!=name);reverse.retain(|(outbound,_),_|outbound!=&name);pending_dns.requests.retain(|(flow,_),_|flows.contains_key(flow));tracing::warn!(outbound=%name,"IP association closed; subsequent flows may reconnect");}
-                },None=>bail!("all packet associations closed"),
+                    }
+                }
+                // Pending flows keep their original decision through selection
+                // and IP Open, including health changes in fallback groups.
+                if let Some(stage) = pending.waiting.get(&key).cloned() {
+                    pending.push(stage, QueuedPacket { flow: key, packet, expires: now + PENDING_PACKET_LIFETIME });
+                    continue;
+                }
+                let mut meta = Metadata { src_ip: key.src.to_string(), dst_ip: key.dst.to_string(), src_port: key.src_port,
+                    dst_port: key.dst_port, network: parsed.network.into(), inbound: "tun".into(), ..Default::default() };
+                meta.domain = engine.domain_for(key.dst, now);
+                if key.protocol == 17 && key.dst_port == 53
+                    && let Some(message) = dns_message(&packet, &parsed)
+                    && let Some(question) = message.queries().first()
+                { meta.domain = question.name().to_utf8().trim_end_matches('.').to_ascii_lowercase(); }
+                let decision = engine.policy.decide(&meta);
+                if let Some(name) = engine.candidates(&decision.outbound).first() {
+                    state.retire_closed(&mut sessions, name);
+                    if sessions.contains_key(name) { state.send(&sessions, name, &packet, now); continue; }
+                }
+                pending.select(&engine, decision.outbound, QueuedPacket { flow: key, packet, expires: now + PENDING_PACKET_LIFETIME });
             },
-            _=expire.tick()=>{let now=Instant::now();expire_flows(&mut flows,&mut reverse,now);pending_dns.requests.retain(|_,request|request.expires>now);},
-            _=tasks.join_next(),if !tasks.is_empty()=>{},
+            completion = pending.tasks.join_next(), if !pending.tasks.is_empty() => {
+                let Some(completion) = completion else { continue };
+                let completion = match completion {
+                    Ok(completion) => completion,
+                    Err(error) if error.is_cancelled() => continue,
+                    Err(error) => return Err(error).context("TUN connection task failed"),
+                };
+                match completion {
+                    ConnectionResult::Selected { action, id, result } => {
+                        let Some(packets) = pending.take(&WaitingFor::Selection(action.clone(), id)) else { continue };
+                        match result {
+                            Ok((name, remote)) => {
+                                state.retire_closed(&mut sessions, &name);
+                                let now = Instant::now();
+                                for packet in packets.into_iter().filter(|packet| packet.expires > now) {
+                                    if sessions.contains_key(&name) { state.send(&sessions, &name, &packet.packet, now); }
+                                    else if let Some(remote) = &remote { pending.associate(&engine, name.clone(), remote.clone(), packet); }
+                                }
+                            },
+                            Err(error) => {
+                                pending.retry_after.insert(action.clone(), Instant::now() + CONNECT_RETRY_DELAY);
+                                tracing::debug!(outbound=%action, %error, "TUN outbound selection failed; queued packets dropped");
+                            },
+                        }
+                    },
+                    ConnectionResult::Opened { name, id, result } => {
+                        let Some(packets) = pending.take(&WaitingFor::Association(name.clone(), id)) else { continue };
+                        match result {
+                            Ok(mut tunnel) => {
+                                if name == primary_outbound && let Some(previous) = effective.as_ref() {
+                                    let next = effective_config(engine.config.tun.as_ref().context("missing TUN configuration")?, &tunnel.info, &engine.config.outbounds[&name])?;
+                                    if previous.addresses != next.addresses || previous.routes != next.routes || previous.dns != next.dns {
+                                        device.reconfigure(previous, &next).await.context("replace negotiated TUN configuration")?;
+                                        effective = Some(next);
+                                    }
+                                }
+                                let preparation = async {
+                                    let discovery = start_discovery(&engine, &name, &mut tunnel).await?;
+                                    let event = session_events(&engine, &name, &tunnel).await?;
+                                    Ok::<_, anyhow::Error>((event, discovery))
+                                }.await;
+                                let (event, discovery) = match preparation {
+                                    Ok(prepared) => prepared,
+                                    Err(error) if name == primary_outbound => return Err(error).context("prepare primary IP session extensions"),
+                                    Err(error) => {
+                                        pending.retry_after.insert(name.clone(), Instant::now() + CONNECT_RETRY_DELAY);
+                                        tracing::warn!(outbound=%name, %error, "IP session extensions failed; queued packets dropped");
+                                        continue;
+                                    },
+                                };
+                                generation += 1;
+                                attach(&mut sessions, &mut tasks, &incoming, name.clone(), tunnel, generation, event, discovery);
+                                let now = Instant::now();
+                                for packet in packets.into_iter().filter(|packet| packet.expires > now) {
+                                    state.send(&sessions, &name, &packet.packet, now);
+                                }
+                            },
+                            Err(error) => {
+                                pending.retry_after.insert(name.clone(), Instant::now() + CONNECT_RETRY_DELAY);
+                                tracing::debug!(outbound=%name, %error, "TUN IP Open failed; queued packets dropped");
+                            },
+                        }
+                    },
+                }
+            },
+            packet = receive.recv() => match packet {
+                Some(Incoming::Packet(name, id, packet)) => {
+                    if let Some(packet) = state.receive(&engine, &sessions, &name, id, &packet, Instant::now()) {
+                        device.write_packet(&packet).await?;
+                    }
+                },
+                Some(Incoming::Closed(name, id)) => {
+                    if state.close(&mut sessions, &name, id) {
+                        tracing::warn!(outbound=%name, "IP association closed; subsequent flows may reconnect");
+                    }
+                },
+                None => bail!("all packet associations closed"),
+            },
+            _ = expire.tick() => {
+                let now = Instant::now();
+                expire_flows(&mut state.flows, &mut state.reverse, now);
+                state.pending_dns.requests.retain(|_, request| request.expires > now);
+                pending.expire(now);
+            },
+            _ = tasks.join_next(), if !tasks.is_empty() => {},
         }
     }
 }
@@ -836,7 +1313,7 @@ mod tests {
     #[tokio::test]
     async fn denied_ip_retries_never_promote_direct() -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        struct Denied(Arc<AtomicUsize>);
+        struct Denied(Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<Instant>>>);
         #[async_trait::async_trait]
         impl Remote for Denied {
             fn protocol(&self) -> &'static str {
@@ -846,6 +1323,7 @@ mod tests {
                 false
             }
             async fn ip(&self, _mtu: u32) -> Result<PacketTunnel> {
+                self.1.lock().unwrap().push(Instant::now());
                 self.0.fetch_add(1, Ordering::SeqCst);
                 bail!("VPN denied lease_unavailable");
             }
@@ -873,8 +1351,12 @@ mod tests {
         cfg.direct_device = Some(direct);
         let engine = Engine::new(cfg)?;
         let attempts = Arc::new(AtomicUsize::new(0));
+        let attempt_times = Arc::new(std::sync::Mutex::new(Vec::new()));
         engine
-            .inject_remote("edge", Arc::new(Denied(attempts.clone())))
+            .inject_remote(
+                "edge",
+                Arc::new(Denied(attempts.clone(), attempt_times.clone())),
+            )
             .await;
         let (device, host) = memory_pair(8);
         let (direct, physical) = memory_pair(8);
@@ -906,15 +1388,27 @@ mod tests {
             0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 10, 77, 0, 2, 192, 0, 2, 7, 0x9c, 0x40, 0,
             53, 0, 8, 0, 0,
         ];
-        for expected in 1..=2 {
-            host.write_packet(&packet).await?;
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while attempts.load(Ordering::SeqCst) < expected {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await?;
+        host.write_packet(&packet).await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while attempts.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut retry = tokio::time::interval(Duration::from_millis(25));
+            while attempts.load(Ordering::SeqCst) < 2 {
+                retry.tick().await;
+                host.write_packet(&packet).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        {
+            let times = attempt_times.lock().unwrap();
+            assert!(times[1].duration_since(times[0]) >= CONNECT_RETRY_DELAY);
         }
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(engine.candidates("auto"), ["edge", "direct"]);
         assert!(
             tokio::time::timeout(Duration::from_millis(20), physical.read_packet())
@@ -1166,6 +1660,790 @@ mod tests {
             assert_eq!(parse_ip(&second.lock().unwrap()[0])?.flow.src,"10.88.0.2".parse::<IpAddr>()?);assert_eq!(parse_ip(&first.lock().unwrap()[0])?.flow.src,"fd00::2".parse::<IpAddr>()?);Ok::<_,anyhow::Error>(())
         }).await.context("packet device routing test timed out")?
     }
+    #[derive(Default)]
+    struct WaitingRemote {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        echo: Option<Arc<Echo>>,
+    }
+    struct ActiveOpen(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for ActiveOpen {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    #[async_trait::async_trait]
+    impl Remote for WaitingRemote {
+        fn protocol(&self) -> &'static str {
+            "waiting"
+        }
+        fn closed(&self) -> bool {
+            false
+        }
+        async fn ip(&self, _mtu: u32) -> Result<PacketTunnel> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.active
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _active = ActiveOpen(self.active.clone());
+            self.entered.notify_one();
+            self.release.notified().await;
+            if let Some(echo) = &self.echo {
+                return echo.ip(1280).await;
+            }
+            bail!("controlled association failure")
+        }
+        async fn udp(&self, _target: &str) -> Result<PacketTunnel> {
+            panic!("unexpected UDP association")
+        }
+        async fn tcp(&self, _target: &str) -> Result<Stream> {
+            panic!("unexpected TCP stream")
+        }
+    }
+
+    fn test_packet(destination: &str) -> Bytes {
+        let packet = "45000021000140004011063f0a4d0002c633640ac3500035000dc3ef68656c6c6f";
+        let data: Vec<u8> = (0..packet.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&packet[i..i + 2], 16).unwrap())
+            .collect();
+        Bytes::from(rewrite_addresses(&data, None, Some(destination.parse().unwrap())).unwrap())
+    }
+
+    #[tokio::test]
+    async fn waiting_outbound_does_not_block_established_bidirectional_flows() -> Result<()> {
+        let engine = Engine::new(serde_json::from_value(serde_json::json!({
+            "outbounds": {
+                "edge": {"address":"127.0.0.1:443", "server_name":"localhost", "token":"test"},
+                "waiting": {"address":"127.0.0.1:443", "server_name":"localhost", "token":"test"}
+            },
+            "groups":{"auto":{"type":"fallback", "members":["waiting", "direct"]}},
+            "rules":[{"type":"IP-CIDR", "value":"198.51.100.0/24", "outbound":"auto"}],
+            "default_outbound":"edge"
+        }))?)?;
+        let edge = Arc::new(Echo {
+            addresses: vec!["10.77.0.2/32".into()],
+            seen: Default::default(),
+        });
+        let waiting = Arc::new(WaitingRemote {
+            ..Default::default()
+        });
+        engine.inject_remote("edge", edge.clone()).await;
+        engine.inject_remote("waiting", waiting.clone()).await;
+        engine.health.write().unwrap().insert(
+            "waiting".into(),
+            crate::engine::Health {
+                healthy: true,
+                latency_ms: 0,
+                protocol: "waiting".into(),
+            },
+        );
+        let primary = edge.ip(1280).await?;
+        let (device, os) = memory_pair(16);
+        let route_engine = engine.clone();
+        let task = tokio::spawn(async move {
+            let _ = route(route_engine, device, "edge".into(), primary, None).await;
+        });
+        let mut guard = TaskGuard(vec![task]);
+        let healthy = test_packet("203.0.113.10");
+        os.write_packet(&healthy).await?;
+        let first = tokio::time::timeout(Duration::from_secs(1), os.read_packet()).await??;
+        assert_eq!(
+            parse_ip(&first)?.flow.src,
+            "203.0.113.10".parse::<IpAddr>()?
+        );
+        os.write_packet(&test_packet("198.51.100.10")).await?;
+        tokio::time::timeout(Duration::from_secs(1), waiting.entered.notified()).await?;
+        os.write_packet(&healthy).await?;
+        let response = tokio::time::timeout(Duration::from_secs(1), os.read_packet())
+            .await
+            .context("established flow blocked by another outbound's IP Open")??;
+        assert_eq!(
+            parse_ip(&response)?.flow.src,
+            "203.0.113.10".parse::<IpAddr>()?
+        );
+        assert_eq!(waiting.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        waiting.release.notify_one();
+        wait_for_count(&waiting.active, 0).await;
+        os.write_packet(&healthy).await?;
+        let after_failure =
+            tokio::time::timeout(Duration::from_secs(1), os.read_packet()).await??;
+        assert_eq!(
+            parse_ip(&after_failure)?.flow.src,
+            "203.0.113.10".parse::<IpAddr>()?
+        );
+        assert!(engine.health.read().unwrap()["waiting"].healthy);
+        assert_eq!(engine.candidates("auto")[0], "waiting");
+        for task in &guard.0 {
+            task.abort();
+        }
+        for task in guard.0.drain(..) {
+            let _ = task.await;
+        }
+        assert_eq!(waiting.active.load(std::sync::atomic::Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    fn queued_packet(number: usize, expires: Instant) -> QueuedPacket {
+        let packet = test_packet(&format!("198.51.{}.{}", number / 256, number % 256));
+        QueuedPacket {
+            flow: parse_ip(&packet).unwrap().flow,
+            packet,
+            expires,
+        }
+    }
+    async fn wait_for_count(counter: &std::sync::atomic::AtomicUsize, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while counter.load(std::sync::atomic::Ordering::SeqCst) != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn asynchronous_association_preserves_the_mdns_offer() -> Result<()> {
+        struct DiscoveryRemote(Arc<std::sync::Mutex<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl Remote for DiscoveryRemote {
+            fn protocol(&self) -> &'static str {
+                "memory-discovery"
+            }
+            fn closed(&self) -> bool {
+                false
+            }
+            async fn ip(&self, _mtu: u32) -> Result<PacketTunnel> {
+                panic!("configured discovery offer was omitted from IP Open")
+            }
+            async fn ip_with_discovery(&self, mtu: u32, offer: &str) -> Result<PacketTunnel> {
+                assert_eq!(mtu, 1280);
+                self.0.lock().unwrap().push(offer.into());
+                Echo {
+                    addresses: vec!["10.77.0.2/32".into()],
+                    seen: Default::default(),
+                }
+                .ip(mtu)
+                .await
+            }
+            async fn udp(&self, _target: &str) -> Result<PacketTunnel> {
+                unreachable!()
+            }
+            async fn tcp(&self, _target: &str) -> Result<Stream> {
+                unreachable!()
+            }
+        }
+        let mut cfg = ping_config("10.77.0.1")?;
+        cfg.outbounds.get_mut("edge").unwrap().mdns =
+            Some(serde_json::from_value(serde_json::json!({
+                "interfaces":["vpn0", "lan0"], "ipv4":true, "services":["_ssh._tcp"]
+            }))?);
+        let expected = cfg.outbounds["edge"].mdns.as_ref().unwrap().offer()?;
+        let engine = Engine::new(cfg)?;
+        let offers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let remote = Arc::new(DiscoveryRemote(offers.clone()));
+        let mut pending = PendingConnections::default();
+        pending.associate(
+            &engine,
+            "edge".into(),
+            remote,
+            queued_packet(0, Instant::now() + PENDING_PACKET_LIFETIME),
+        );
+        let completion = tokio::time::timeout(Duration::from_secs(1), pending.tasks.join_next())
+            .await?
+            .unwrap()?;
+        let ConnectionResult::Opened { name, id, result } = completion else {
+            bail!("expected IP Open completion")
+        };
+        let tunnel = result?;
+        assert_eq!(*offers.lock().unwrap(), [expected]);
+        assert_eq!(
+            pending
+                .take(&WaitingFor::Association(name, id))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(pending.queued, 0);
+        drop(tunnel);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn secondary_extension_failures_drop_their_tunnel_and_preserve_healthy_flows()
+    -> Result<()> {
+        struct BrokenExtensions {
+            opened: mpsc::UnboundedSender<mpsc::Sender<Bytes>>,
+        }
+        #[async_trait::async_trait]
+        impl Remote for BrokenExtensions {
+            fn protocol(&self) -> &'static str {
+                "memory-extensions"
+            }
+            fn closed(&self) -> bool {
+                false
+            }
+            async fn ip(&self, mtu: u32) -> Result<PacketTunnel> {
+                let tunnel = Echo {
+                    addresses: vec!["10.88.0.2/32".into()],
+                    seen: Default::default(),
+                }
+                .ip(mtu)
+                .await?;
+                self.opened.send(tunnel.send.clone())?;
+                Ok(tunnel)
+            }
+            async fn ip_with_discovery(&self, mtu: u32, offer: &str) -> Result<PacketTunnel> {
+                let mut tunnel = self.ip(mtu).await?;
+                tunnel.info.capabilities = vec![offer.into()];
+                // A selected capability with no discovery channel must fail setup.
+                assert!(tunnel.discovery.is_none());
+                Ok(tunnel)
+            }
+            async fn udp(&self, _target: &str) -> Result<PacketTunnel> {
+                unreachable!()
+            }
+            async fn tcp(&self, _target: &str) -> Result<Stream> {
+                unreachable!()
+            }
+        }
+        for failure in ["discovery", "events"] {
+            let mut cfg = ping_config("10.77.0.1")?;
+            let mut broken = cfg.outbounds["edge"].clone();
+            if failure == "discovery" {
+                broken.mdns = Some(serde_json::from_value(serde_json::json!({
+                    "interfaces":["vpn0", "lan0"], "ipv4":true, "services":["_ssh._tcp"]
+                }))?);
+            } else {
+                broken.on_connect = "/bin/true".into();
+            }
+            cfg.outbounds.insert("broken".into(), broken);
+            cfg.groups.insert(
+                "auto".into(),
+                serde_json::from_value(serde_json::json!({
+                    "type":"fallback", "members":["broken", "direct"]
+                }))?,
+            );
+            cfg.rules = serde_json::from_value(serde_json::json!([
+                {"type":"IP-CIDR", "value":"198.51.100.0/24", "outbound":"auto"}
+            ]))?;
+            let mut direct = cfg.tun.clone().unwrap();
+            direct.name = "physical0".into();
+            cfg.direct_device = Some(direct);
+            let engine = Engine::new(cfg)?;
+            if failure == "events" {
+                engine.events.begin_shutdown();
+            }
+            let edge = Arc::new(Echo {
+                addresses: vec!["10.77.0.2/32".into()],
+                seen: Default::default(),
+            });
+            engine.inject_remote("edge", edge.clone()).await;
+            let (opened, mut opens) = mpsc::unbounded_channel();
+            engine
+                .inject_remote("broken", Arc::new(BrokenExtensions { opened }))
+                .await;
+            let primary = edge.ip(1280).await?;
+            let (device, host) = memory_pair(8);
+            let (direct, physical) = memory_pair(8);
+            let route_engine = engine.clone();
+            let guard = TaskGuard(vec![tokio::spawn(async move {
+                route(route_engine, device, "edge".into(), primary, Some(direct))
+                    .await
+                    .unwrap();
+            })]);
+            let healthy = test_packet("203.0.113.10");
+            host.write_packet(&healthy).await?;
+            tokio::time::timeout(Duration::from_secs(1), host.read_packet()).await??;
+            host.write_packet(&test_packet("198.51.100.10")).await?;
+            let rejected = tokio::time::timeout(Duration::from_secs(1), opens.recv())
+                .await?
+                .context("secondary IP Open did not run")?;
+            tokio::time::timeout(Duration::from_secs(1), rejected.closed())
+                .await
+                .context("failed extension retained the packet tunnel")?;
+            host.write_packet(&healthy).await?;
+            let reply = tokio::time::timeout(Duration::from_secs(1), host.read_packet()).await??;
+            assert_eq!(
+                parse_ip(&reply)?.flow.src,
+                "203.0.113.10".parse::<IpAddr>()?,
+                "{failure}"
+            );
+            assert_eq!(edge.seen.lock().unwrap().len(), 2, "{failure}");
+            assert_eq!(engine.candidates("auto")[0], "broken", "{failure}");
+            assert!(!guard.0[0].is_finished(), "{failure}");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), physical.read_packet())
+                    .await
+                    .is_err(),
+                "{failure}"
+            );
+            drop(guard);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn queued_packets_cannot_bind_a_retired_primary_dhcp_address() -> Result<()> {
+        let mut state = FlowState {
+            primary_outbound: "edge".into(),
+            ..Default::default()
+        };
+        let (send, mut outgoing) = mpsc::channel(4);
+        let sessions = HashMap::from([(
+            "edge".into(),
+            Session {
+                send,
+                addresses: vec!["10.77.0.3/32".into()],
+                generation: 2,
+                lease_ipv4: Some("10.77.0.3".parse()?),
+                quic_connection: None,
+                _events: None,
+                _discovery: None,
+            },
+        )]);
+        let previous = test_packet("203.0.113.10");
+        state.send(&sessions, "edge", &previous, Instant::now());
+        assert!(state.flows.is_empty());
+        assert!(state.reverse.is_empty());
+        assert!(matches!(
+            outgoing.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let current = rewrite_addresses(&previous, Some("10.77.0.3".parse()?), None)?;
+        state.send(&sessions, "edge", &current, Instant::now());
+        assert_eq!(state.flows.len(), 1);
+        assert_eq!(
+            parse_ip(&outgoing.try_recv()?)?.flow.src,
+            "10.77.0.3".parse::<IpAddr>()?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_open_deduplicates_requests_and_drops_newest_at_the_outbound_limit() {
+        let engine = Engine::new(
+            serde_json::from_value(serde_json::json!({"default_outbound":"reject"})).unwrap(),
+        )
+        .unwrap();
+        let remote = Arc::new(WaitingRemote::default());
+        let mut pending = PendingConnections::default();
+        let expires = Instant::now() + PENDING_PACKET_LIFETIME;
+        for number in 0..MAX_PENDING_PER_OUTBOUND + 5 {
+            pending.associate(
+                &engine,
+                "edge".into(),
+                remote.clone(),
+                queued_packet(number, expires),
+            );
+        }
+        remote.entered.notified().await;
+        assert_eq!(remote.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(pending.tasks.len(), 1);
+        assert_eq!(pending.queued, MAX_PENDING_PER_OUTBOUND);
+        assert_eq!(pending.waiting.len(), MAX_PENDING_PER_OUTBOUND);
+        let packets = &pending.associations["edge"].packets;
+        assert_eq!(
+            packets.front().unwrap().flow,
+            queued_packet(0, expires).flow
+        );
+        assert_eq!(
+            packets.back().unwrap().flow,
+            queued_packet(MAX_PENDING_PER_OUTBOUND - 1, expires).flow
+        );
+        pending.expire(expires);
+        assert_eq!(pending.queued, 0);
+        assert!(pending.waiting.is_empty());
+        assert!(pending.associations.is_empty());
+        assert!(
+            pending
+                .tasks
+                .join_next()
+                .await
+                .unwrap()
+                .err()
+                .unwrap()
+                .is_cancelled()
+        );
+        assert_eq!(remote.active.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn pending_connections_enforce_global_task_and_packet_budgets_and_cancel_on_drop() {
+        let engine = Engine::new(
+            serde_json::from_value(serde_json::json!({"default_outbound":"reject"})).unwrap(),
+        )
+        .unwrap();
+        let remote = Arc::new(WaitingRemote::default());
+        let mut pending = PendingConnections::default();
+        let expires = Instant::now() + PENDING_PACKET_LIFETIME;
+        for number in 0..MAX_PENDING_CONNECTIONS + 5 {
+            pending.associate(
+                &engine,
+                format!("edge-{number}"),
+                remote.clone(),
+                queued_packet(number, expires),
+            );
+        }
+        assert_eq!(pending.tasks.len(), MAX_PENDING_CONNECTIONS);
+        assert_eq!(pending.associations.len(), MAX_PENDING_CONNECTIONS);
+        wait_for_count(&remote.calls, MAX_PENDING_CONNECTIONS).await;
+        for number in 0..MAX_PENDING_PACKETS + 100 {
+            pending.associate(
+                &engine,
+                format!("edge-{}", number % MAX_PENDING_CONNECTIONS),
+                remote.clone(),
+                queued_packet(number, expires),
+            );
+        }
+        assert_eq!(pending.queued, MAX_PENDING_PACKETS);
+        assert!(
+            pending
+                .associations
+                .values()
+                .all(|pending| pending.packets.len() <= MAX_PENDING_PER_OUTBOUND)
+        );
+        assert_eq!(
+            remote.calls.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_PENDING_CONNECTIONS
+        );
+        drop(pending);
+        wait_for_count(&remote.active, 0).await;
+    }
+
+    #[tokio::test]
+    async fn two_group_selections_share_one_ip_open_and_its_failure_drops_all_waiters() -> Result<()>
+    {
+        let engine = Engine::new(serde_json::from_value(serde_json::json!({
+            "outbounds":{"edge":{"address":"127.0.0.1:443", "server_name":"localhost", "token":"test"}},
+            "groups":{"one":{"type":"select","members":["edge"]}, "two":{"type":"fallback","members":["edge","direct"]}},
+            "default_outbound":"one"
+        }))?)?;
+        let remote = Arc::new(WaitingRemote::default());
+        engine.inject_remote("edge", remote.clone()).await;
+        let mut pending = PendingConnections::default();
+        let expires = Instant::now() + PENDING_PACKET_LIFETIME;
+        for number in 0..10 {
+            pending.select(&engine, "one".into(), queued_packet(number, expires));
+        }
+        pending.select(&engine, "two".into(), queued_packet(10, expires));
+        assert_eq!(pending.selections.len(), 2);
+        assert_eq!(pending.tasks.len(), 2);
+        for _ in 0..2 {
+            let ConnectionResult::Selected { action, id, result } =
+                pending.tasks.join_next().await.unwrap()?
+            else {
+                bail!("expected selection completion")
+            };
+            let (name, selected) = result?;
+            let packets = pending.take(&WaitingFor::Selection(action, id)).unwrap();
+            for packet in packets {
+                pending.associate(&engine, name.clone(), selected.clone().unwrap(), packet);
+            }
+        }
+        remote.entered.notified().await;
+        assert_eq!(remote.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(pending.associations.len(), 1);
+        assert_eq!(pending.queued, 11);
+        assert_eq!(pending.tasks.len(), 1);
+        engine.mark_unhealthy("edge");
+        assert_eq!(engine.candidates("two")[0], "direct");
+        pending.select(&engine, "two".into(), queued_packet(0, expires));
+        assert!(pending.selections.is_empty());
+        assert_eq!(pending.associations["edge"].packets.len(), 12);
+        assert_eq!(pending.tasks.len(), 1);
+        remote.release.notify_one();
+        let ConnectionResult::Opened { name, id, result } =
+            pending.tasks.join_next().await.unwrap()?
+        else {
+            bail!("expected association completion")
+        };
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("controlled association failure")
+        );
+        assert_eq!(
+            pending
+                .take(&WaitingFor::Association(name, id))
+                .unwrap()
+                .len(),
+            12
+        );
+        assert_eq!(pending.queued, 0);
+        assert!(pending.waiting.is_empty());
+        // No queued packet is passed to the group's DIRECT fallback after Open.
+        assert!(pending.tasks.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queue_expiry_preserves_a_later_packet_for_the_same_pending_flow() {
+        let engine = Engine::new(
+            serde_json::from_value(serde_json::json!({"default_outbound":"reject"})).unwrap(),
+        )
+        .unwrap();
+        let remote = Arc::new(WaitingRemote::default());
+        let mut pending = PendingConnections::default();
+        let now = Instant::now();
+        pending.associate(
+            &engine,
+            "edge".into(),
+            remote.clone(),
+            queued_packet(0, now),
+        );
+        pending.associate(
+            &engine,
+            "edge".into(),
+            remote,
+            queued_packet(0, now + PENDING_PACKET_LIFETIME),
+        );
+        pending.expire(now);
+        assert_eq!(pending.queued, 1);
+        assert_eq!(pending.waiting.len(), 1);
+        assert_eq!(pending.associations.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ip_open_timeout_cancels_the_pending_io_and_releases_its_queue() -> Result<()> {
+        let engine = Engine::new(
+            serde_json::from_value(serde_json::json!({"default_outbound":"reject"})).unwrap(),
+        )
+        .unwrap();
+        let remote = Arc::new(WaitingRemote::default());
+        let mut pending = PendingConnections {
+            association_timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        pending.associate(
+            &engine,
+            "edge".into(),
+            remote.clone(),
+            queued_packet(0, Instant::now() + PENDING_PACKET_LIFETIME),
+        );
+        let ConnectionResult::Opened { name, id, result } =
+            pending.tasks.join_next().await.unwrap()?
+        else {
+            bail!("expected association completion")
+        };
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("TUN IP association timeout")
+        );
+        assert_eq!(remote.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(remote.active.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            pending
+                .take(&WaitingFor::Association(name, id))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(pending.queued, 0);
+        assert!(pending.waiting.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_completed_open_cannot_replace_a_new_pending_generation_and_closes_its_tunnel()
+    -> Result<()> {
+        let engine = Engine::new(
+            serde_json::from_value(serde_json::json!({"default_outbound":"reject"})).unwrap(),
+        )
+        .unwrap();
+        let remote = Arc::new(Echo {
+            addresses: vec!["10.77.0.2/32".into()],
+            seen: Default::default(),
+        });
+        let mut pending = PendingConnections::default();
+        let expires = Instant::now() + PENDING_PACKET_LIFETIME;
+        pending.associate(
+            &engine,
+            "edge".into(),
+            remote.clone(),
+            queued_packet(0, expires),
+        );
+        let ConnectionResult::Opened { name, id, result } =
+            pending.tasks.join_next().await.unwrap()?
+        else {
+            bail!("expected association completion")
+        };
+        let tunnel = result?;
+        let sender = tunnel.send.clone();
+        pending.expire(expires);
+        pending.associate(
+            &engine,
+            "edge".into(),
+            remote,
+            queued_packet(0, Instant::now() + PENDING_PACKET_LIFETIME),
+        );
+        let next_id = pending.associations["edge"].id;
+        assert_ne!(id, next_id);
+        assert!(pending.take(&WaitingFor::Association(name, id)).is_none());
+        assert_eq!(pending.associations["edge"].id, next_id);
+        assert_eq!(pending.queued, 1);
+        drop(tunnel);
+        tokio::time::timeout(Duration::from_secs(1), sender.closed()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_transport_handshake_does_not_block_established_flows() -> Result<()> {
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let engine = Engine::new(serde_json::from_value(serde_json::json!({
+            "outbounds": {
+                "edge": {"address":"127.0.0.1:443", "server_name":"localhost", "token":"test"},
+                "waiting": {"address":blackhole.local_addr()?.to_string(), "server_name":"localhost", "token":"test", "protocols":["quic"], "dial_timeout_ms":120000}
+            },
+            "rules":[{"type":"IP-CIDR", "value":"198.51.100.0/24", "outbound":"waiting"}],
+            "default_outbound":"edge"
+        }))?)?;
+        let edge = Arc::new(Echo {
+            addresses: vec!["10.77.0.2/32".into()],
+            seen: Default::default(),
+        });
+        engine.inject_remote("edge", edge.clone()).await;
+        let primary = edge.ip(1280).await?;
+        let (device, os) = memory_pair(16);
+        let task = tokio::spawn(async move {
+            let _ = route(engine, device, "edge".into(), primary, None).await;
+        });
+        let mut guard = TaskGuard(vec![task]);
+        let healthy = test_packet("203.0.113.10");
+        os.write_packet(&healthy).await?;
+        tokio::time::timeout(Duration::from_secs(1), os.read_packet()).await??;
+        os.write_packet(&test_packet("198.51.100.10")).await?;
+        let mut initial = [0; 2048];
+        tokio::time::timeout(Duration::from_secs(1), blackhole.recv(&mut initial)).await??;
+        os.write_packet(&healthy).await?;
+        let response = tokio::time::timeout(Duration::from_secs(1), os.read_packet()).await??;
+        assert_eq!(
+            parse_ip(&response)?.flow.src,
+            "203.0.113.10".parse::<IpAddr>()?
+        );
+        for task in &guard.0 {
+            task.abort();
+        }
+        for task in guard.0.drain(..) {
+            let _ = task.await;
+        }
+        Ok(())
+    }
+
+    fn echo_reply(packet: &[u8]) -> Vec<u8> {
+        let parsed = parse_ip(packet).unwrap();
+        let mut reply =
+            rewrite_addresses(packet, Some(parsed.flow.dst), Some(parsed.flow.src)).unwrap();
+        reply[parsed.header_len..parsed.header_len + 4].rotate_left(2);
+        reply
+    }
+
+    #[tokio::test]
+    async fn reconnect_clears_old_flow_mappings_and_ignores_old_packets_and_close_events()
+    -> Result<()> {
+        let engine = Engine::new(serde_json::from_value(serde_json::json!({
+            "outbounds":{"edge":{"address":"127.0.0.1:443", "server_name":"localhost", "token":"test"}},
+            "default_outbound":"edge"
+        }))?)?;
+        let mut state = FlowState::default();
+        let (first, mut receive_first) = mpsc::channel(2);
+        let mut sessions = HashMap::from([(
+            "edge".into(),
+            Session {
+                send: first,
+                addresses: vec!["10.77.0.2/32".into()],
+                generation: 1,
+                lease_ipv4: None,
+                quic_connection: None,
+                _events: None,
+                _discovery: None,
+            },
+        )]);
+        let original = test_packet("203.0.113.10");
+        state.send(&sessions, "edge", &original, Instant::now());
+        let old_packet = receive_first.recv().await.unwrap();
+        assert_eq!(state.flows.len(), 1);
+        assert!(state.close(&mut sessions, "edge", 1));
+        assert!(state.flows.is_empty());
+        assert!(state.reverse.is_empty());
+        let (second, mut receive_second) = mpsc::channel(2);
+        sessions.insert(
+            "edge".into(),
+            Session {
+                send: second,
+                addresses: vec!["10.88.0.2/32".into()],
+                generation: 2,
+                lease_ipv4: None,
+                quic_connection: None,
+                _events: None,
+                _discovery: None,
+            },
+        );
+        state.send(&sessions, "edge", &original, Instant::now());
+        let new_packet = receive_second.recv().await.unwrap();
+        assert_eq!(
+            parse_ip(&new_packet)?.flow.src,
+            "10.88.0.2".parse::<IpAddr>()?
+        );
+        assert!(
+            state
+                .receive(
+                    &engine,
+                    &sessions,
+                    "edge",
+                    1,
+                    &echo_reply(&old_packet),
+                    Instant::now()
+                )
+                .is_none()
+        );
+        assert!(!state.close(&mut sessions, "edge", 1));
+        assert_eq!(sessions["edge"].generation, 2);
+        assert_eq!(state.flows.len(), 1);
+        let restored = state
+            .receive(
+                &engine,
+                &sessions,
+                "edge",
+                2,
+                &echo_reply(&new_packet),
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(parse_ip(&restored)?.flow.dst, parse_ip(&original)?.flow.src);
+        assert!(state.close(&mut sessions, "edge", 2));
+        assert!(state.flows.is_empty());
+        assert!(state.reverse.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_packets_cancel_a_custom_long_transport_handshake() -> Result<()> {
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let engine = Engine::new(serde_json::from_value(serde_json::json!({
+            "outbounds":{"waiting":{"address":blackhole.local_addr()?.to_string(), "server_name":"localhost", "token":"test", "protocols":["quic"], "dial_timeout_ms":120000}},
+            "default_outbound":"waiting"
+        }))?)?;
+        let mut pending = PendingConnections::default();
+        let expires = Instant::now() + PENDING_PACKET_LIFETIME;
+        pending.select(&engine, "waiting".into(), queued_packet(0, expires));
+        let mut initial = [0; 2048];
+        tokio::time::timeout(Duration::from_secs(1), blackhole.recv(&mut initial)).await??;
+        pending.expire(expires);
+        assert!(pending.selections.is_empty());
+        assert!(pending.waiting.is_empty());
+        assert_eq!(pending.queued, 0);
+        let result = pending.tasks.join_next().await.unwrap();
+        assert!(result.err().unwrap().is_cancelled());
+        Ok(())
+    }
+
     #[test]
     fn delegated_prefix_preserves_source_and_direct_requires_backend() {
         let source = "fd00::99".parse().unwrap();
@@ -1181,7 +2459,8 @@ mod tests {
         assert!(
             config
                 .validate()
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .to_string()
                 .contains("direct_device")
         );

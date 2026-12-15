@@ -64,11 +64,15 @@ pub async fn resolve(target: &str, dns: &str, interface: &str) -> Result<Vec<Soc
             op::{Message, Query},
             rr::{Name, RData},
         };
+        // Wire names always include the root label. Keep the in-memory
+        // question identical for strict comparison after decoding the reply.
+        let mut name = Name::from_ascii(&host)?;
+        name.set_fqdn(true);
         let mut query = Message::new();
         query
             .set_id(rand::random())
             .set_recursion_desired(true)
-            .add_query(Query::query(Name::from_ascii(&host)?, kind));
+            .add_query(Query::query(name, kind));
         let socket = udp_socket(upstream, interface).await?;
         socket.send(&query.to_vec()?).await?;
         let mut buffer = vec![0; 65535];

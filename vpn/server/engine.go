@@ -46,7 +46,8 @@ type Engine struct {
 	tls             atomic.Pointer[tls.Config]
 	enabled         atomic.Bool
 	mu              sync.Mutex
-	connections     map[*quic.Conn]struct{}
+	connections     map[*quic.Conn]*nativeAuthentication
+	nativePending   int
 	listeners       map[*quic.Listener]*quic.Transport
 	flows           map[string]int
 	ipActive        map[string]bool
@@ -68,7 +69,7 @@ func New(c Config, tlsConfig *tls.Config) (*Engine, error) {
 	if tlsConfig == nil {
 		return nil, errors.New("TLS configuration is required")
 	}
-	e := &Engine{hooks: hooks.New(), Resolver: net.DefaultResolver, Dialer: net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}, connections: make(map[*quic.Conn]struct{}), listeners: make(map[*quic.Listener]*quic.Transport), flows: make(map[string]int), ipActive: make(map[string]bool), done: make(chan struct{})}
+	e := &Engine{hooks: hooks.New(), Resolver: net.DefaultResolver, Dialer: net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}, connections: make(map[*quic.Conn]*nativeAuthentication), listeners: make(map[*quic.Listener]*quic.Transport), flows: make(map[string]int), ipActive: make(map[string]bool), done: make(chan struct{})}
 	e.BackendFactory = func(ctx context.Context, _ string, c device.Config) (device.PacketConn, error) {
 		return device.Open(ctx, c)
 	}
@@ -179,21 +180,50 @@ func (e *Engine) ServeQUIC(pc net.PacketConn, generator quic.ConnectionIDGenerat
 		if err != nil {
 			return err
 		}
+		acceptedAt := time.Now()
+		native := conn.ConnectionState().TLS.NegotiatedProtocol == protocol.ALPN
 		e.mu.Lock()
-		if !e.enabled.Load() || len(e.connections) >= e.config.Load().config.MaxConnections {
+		select {
+		case <-e.done:
+			e.mu.Unlock()
+			_ = conn.CloseWithError(1, "gateway shutting down")
+			return net.ErrClosed
+		default:
+		}
+		maxConnections := e.config.Load().config.MaxConnections
+		if !e.enabled.Load() || len(e.connections) >= maxConnections || native && e.nativePending >= max(1, min(maxConnections/2, maxPendingNativeConnections)) {
 			e.mu.Unlock()
 			_ = conn.CloseWithError(1, "gateway unavailable")
 			continue
 		}
-		e.connections[conn] = struct{}{}
+		var authentication *nativeAuthentication
+		if native {
+			e.nativePending++
+			authentication = newNativeAuthentication(acceptedAt.Add(nativeAuthenticationTimeout), func() {
+				_ = conn.CloseWithError(1, "authentication timeout")
+			}, func() {
+				e.mu.Lock()
+				e.nativePending--
+				e.mu.Unlock()
+			})
+		}
+		e.connections[conn] = authentication
 		e.requests.Add(1)
 		e.mu.Unlock()
 		go func() {
 			defer e.requests.Done()
-			defer func() { _ = conn.CloseWithError(0, ""); e.mu.Lock(); delete(e.connections, conn); e.mu.Unlock() }()
+			defer func() {
+				_ = conn.CloseWithError(0, "")
+				if authentication != nil {
+					authentication.close()
+				}
+				e.mu.Lock()
+				delete(e.connections, conn)
+				e.mu.Unlock()
+			}()
 			switch conn.ConnectionState().TLS.NegotiatedProtocol {
 			case protocol.ALPN:
-				e.serveNative(conn)
+				e.serveNative(conn, authentication)
 			case http3.NextProtoH3:
 				_ = h3.ServeQUICConn(conn)
 			default:
@@ -301,6 +331,8 @@ func (e *Engine) requestContext(parent context.Context) (context.Context, func()
 }
 
 type association struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
 	reflector *mdns.Session
 	lease     *binding
 	done      chan struct{}
@@ -328,6 +360,7 @@ func (a *association) end(reason string) error {
 	var err error
 	a.once.Do(func() {
 		a.closed.Store(true)
+		a.cancel()
 		close(a.done)
 		a.events.End(reason)
 		err = a.backend.Close()
@@ -551,8 +584,10 @@ func (e *Engine) openAssociation(ctx context.Context, i *identity, open protocol
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	defer func() {
 		if !ok {
+			cancel()
 			release()
 		}
 	}()
@@ -610,7 +645,7 @@ func (e *Engine) openAssociation(ctx context.Context, i *identity, open protocol
 		return nil, errors.New("backend returned no packet interface")
 	}
 	ok = true
-	a := &association{reflector: reflector, done: make(chan struct{}), lease: lease, events: events, backend: backend, identity: i, mode: open.Mode, reply: reply, release: release}
+	a := &association{ctx: ctx, cancel: cancel, reflector: reflector, done: make(chan struct{}), lease: lease, events: events, backend: backend, identity: i, mode: open.Mode, reply: reply, release: release}
 	if open.Mode == "ip" {
 		a.release = func() {
 			e.mu.Lock()
