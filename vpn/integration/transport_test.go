@@ -446,3 +446,57 @@ func TestRustTransports(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalSessionHooksOnlyForReadyTUN(t *testing.T) {
+	for _, transport := range []string{"quic", "h3", "h2"} {
+		t.Run(transport, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "session")
+			if err := os.WriteFile(path, []byte(`#!/bin/sh
+echo "$VPN_EVENT/$VPN_ROLE/$VPN_OUTBOUND/$VPN_CLIENT_IP/$VPN_PROTOCOL/$VPN_REMOTE_ADDR/$VPN_INTERFACE/$VPN_SESSION_ID/$VPN_DISCONNECT_REASON" >> "$0.log"
+`), 0700); err != nil {
+				t.Fatal(err)
+			}
+			remote := endpoint(t)
+			remote.Protocols = []string{transport}
+			remote.OnConnect, remote.OnDisconnect = path, path
+			probe, err := client.DialPacket(t.Context(), remote, "ip", "", 1280)
+			if err != nil {
+				t.Fatal(err)
+			}
+			probe.Close()
+			for _, fail := range []bool{true, false} {
+				core, err := client.New(client.Config{Outbounds: map[string]client.Remote{"edge": remote}, DefaultOutbound: "edge", TUN: &device.Config{Name: "test0"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer core.Close()
+				core.BackendFactory = func(context.Context, device.Config) (device.PacketConn, error) {
+					if fail {
+						return nil, io.ErrClosedPipe
+					}
+					a, b := device.Pipe(1)
+					t.Cleanup(func() { b.Close() })
+					return a, nil
+				}
+				if err = core.Start(t.Context()); (err != nil) != fail {
+					t.Fatal(err)
+				}
+				core.Close()
+				if fail {
+					if _, err = os.Stat(path + ".log"); !os.IsNotExist(err) {
+						t.Fatal("probe or failed backend triggered hook")
+					}
+				}
+			}
+			data, err := os.ReadFile(path + ".log")
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+			prefix := "/client/edge/10.77.0.2/" + transport + "/" + remote.Address + "/test0/"
+			if len(lines) != 2 || !strings.HasPrefix(lines[0], "connect"+prefix) || len(strings.TrimPrefix(lines[0], "connect"+prefix)) != 33 || lines[1] != "dis"+lines[0]+"local_close" {
+				t.Fatalf("unexpected client events: %q", data)
+			}
+		})
+	}
+}
