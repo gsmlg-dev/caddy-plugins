@@ -29,6 +29,7 @@ type flowBinding struct {
 	source   netip.Addr
 	last     time.Time
 	session  PacketSession
+	queued   int // Waiting packets, protected by tunForwarder.mu.
 }
 
 func keyFor(p protocol.IPPacket) flowKey {
@@ -62,7 +63,9 @@ func (c *Client) startTUN() error {
 	if err != nil {
 		return fmt.Errorf("open primary IP tunnel: %w", err)
 	}
+	c.tunMu.Lock()
 	c.sessions[name] = s
+	c.tunMu.Unlock()
 	cfg := *c.cfg.TUN
 	info := s.Info()
 	if cfg.MTU == 0 || cfg.MTU > info.MTU {
@@ -91,13 +94,17 @@ func (c *Client) startTUN() error {
 	if err != nil {
 		return err
 	}
+	forwarder := newTUNForwarder(c)
+	c.tunForwarder = forwarder
 	if c.direct != nil {
 		session := &localPacketSession{PacketConn: c.direct, cfg: *c.cfg.DirectDevice}
+		c.tunMu.Lock()
 		c.sessions["direct"] = session
-		go c.readTunnel("direct", session)
+		c.tunMu.Unlock()
+		forwarder.launch(func() { c.readTunnel("direct", session) })
 	}
-	go c.readTunnel(name, s)
-	go c.routePackets()
+	forwarder.launch(func() { c.readTunnel(name, s) })
+	forwarder.launch(c.routePackets)
 	return nil
 }
 func splitDefaults(routes []string) []string {
@@ -115,25 +122,8 @@ func splitDefaults(routes []string) []string {
 	return out
 }
 
-func (c *Client) session(name string) (PacketSession, error) {
-	c.tunMu.Lock()
-	defer c.tunMu.Unlock()
-	if s := c.sessions[name]; s != nil {
-		return s, nil
-	}
-	if name == "direct" {
-		return nil, errors.New("no active direct_device")
-	}
-	s, err := DialPacket(c.ctx, c.cfg.Outbounds[name], "ip", "", c.cfg.TUN.MTU)
-	c.recordHealth(name, err, 0)
-	if err != nil {
-		return nil, err
-	}
-	c.sessions[name] = s
-	go c.readTunnel(name, s)
-	return s, nil
-}
 func (c *Client) routePackets() {
+	forwarder := c.tunForwarder
 	for {
 		packet, err := c.device.ReadPacket(c.ctx)
 		if err != nil {
@@ -148,16 +138,15 @@ func (c *Client) routePackets() {
 			c.dropped.Add(1)
 			continue
 		}
-		key := keyFor(p)
-		now := time.Now()
+		key, now := keyFor(p), time.Now()
 		c.tunMu.Lock()
 		binding := c.flows[key]
 		if binding != nil && now.Sub(binding.last) > 5*time.Minute {
-			delete(c.reverse, binding.reverse)
-			delete(c.flows, key)
+			c.removeFlow(binding)
 			binding = nil
 		}
 		c.tunMu.Unlock()
+		created := false
 		if binding == nil {
 			m := rules.Metadata{SrcIP: p.SrcIP, DstIP: p.DstIP, SrcPort: p.SrcPort, DstPort: p.DstPort, Network: p.Network, Inbound: "tun", Domain: c.domainFor(p.DstIP)}
 			name, err := c.choose(c.engine.Match(m).Outbound)
@@ -165,65 +154,32 @@ func (c *Client) routePackets() {
 				c.dropped.Add(1)
 				continue
 			}
-			s, err := c.session(name)
-			if err != nil {
-				c.dropped.Add(1)
-				continue
-			}
-			source := p.SrcIP
-			if name != "direct" {
-				source, err = assignedSource(s.Info().Addresses, p.SrcIP)
-				if err != nil {
-					c.dropped.Add(1)
-					continue
-				}
-			}
-			binding = &flowBinding{key: key, outbound: name, source: source, last: now, session: s}
-			binding.reverse = reverseKey{outbound: name, flowKey: flowKey{src: p.DstIP, dst: source, srcPort: p.DstPort, dstPort: p.SrcPort, protocol: p.Protocol}}
+			// Reserve the flow's selected exit before connection setup. Later
+			// packets keep this decision while its bounded queue is waiting.
+			binding = &flowBinding{key: key, outbound: name, last: now}
 			c.tunMu.Lock()
 			if len(c.flows) >= 8192 {
 				c.expireFlows(now)
 			}
-			old := c.reverse[binding.reverse]
-			if len(c.flows) >= 8192 || (old != nil && old.key != key) {
+			if len(c.flows) >= 8192 {
 				c.tunMu.Unlock()
 				c.dropped.Add(1)
 				continue
 			}
 			c.flows[key] = binding
-			c.reverse[binding.reverse] = binding
 			c.tunMu.Unlock()
+			created = true
 		}
 		c.tunMu.Lock()
 		binding.last = now
 		c.tunMu.Unlock()
-		s, err := c.session(binding.outbound)
-		if err != nil {
-			c.dropped.Add(1)
-			continue
-		}
-		if binding.session != s {
-			c.tunMu.Lock()
-			if c.flows[key] == binding {
-				delete(c.flows, key)
-				delete(c.reverse, binding.reverse)
+		if !forwarder.enqueue(packet, binding) {
+			if created {
+				c.tunMu.Lock()
+				c.removeFlow(binding)
+				c.tunMu.Unlock()
 			}
-			c.tunMu.Unlock()
 			c.dropped.Add(1)
-			continue
-		}
-		originalPacket := packet
-		if p.SrcIP != binding.source {
-			packet, err = protocol.UpdateIPAddresses(packet, binding.source, netip.Addr{})
-			if err != nil {
-				c.dropped.Add(1)
-				continue
-			}
-		}
-		c.observeDNSQuery(originalPacket)
-		if err = s.WritePacket(c.ctx, packet); err != nil {
-			c.dropped.Add(1)
-			c.forgetDNSQuery(originalPacket)
 		}
 	}
 }
@@ -231,16 +187,15 @@ func (c *Client) readTunnel(name string, s PacketSession) {
 	for {
 		packet, err := s.ReadPacket(c.ctx)
 		if err != nil {
-			if c.ctx.Err() == nil && name != "direct" {
-				c.recordHealth(name, err, 0)
-			}
 			c.tunMu.Lock()
 			if c.sessions[name] == s {
+				if c.ctx.Err() == nil && name != "direct" {
+					c.recordHealth(name, err, 0)
+				}
 				delete(c.sessions, name)
-				for key, b := range c.flows {
+				for _, b := range c.flows {
 					if b.session == s {
-						delete(c.flows, key)
-						delete(c.reverse, b.reverse)
+						c.removeFlow(b)
 					}
 				}
 			}
@@ -311,14 +266,13 @@ func assignedSource(addresses []string, original netip.Addr) (netip.Addr, error)
 	return candidate, nil
 }
 func (c *Client) expireFlows(now time.Time) {
-	for key, b := range c.flows {
+	for _, b := range c.flows {
 		ttl := 5 * time.Minute
 		if b.key.protocol == 17 {
 			ttl = time.Minute
 		}
 		if now.Sub(b.last) > ttl {
-			delete(c.flows, key)
-			delete(c.reverse, b.reverse)
+			c.removeFlow(b)
 		}
 	}
 }

@@ -77,6 +77,7 @@ type Client struct {
 	device         device.PacketConn
 	direct         device.PacketConn
 	tunMu          sync.Mutex
+	tunForwarder   *tunForwarder
 	sessions       map[string]PacketSession
 	flows          map[flowKey]*flowBinding
 	reverse        map[reverseKey]*flowBinding
@@ -352,17 +353,7 @@ func (c *Client) Close() error {
 	for _, r := range resources {
 		_ = r.Close()
 	}
-	if c.device != nil {
-		_ = c.device.Close()
-	}
-	if c.direct != nil {
-		_ = c.direct.Close()
-	}
-	c.tunMu.Lock()
-	for _, s := range c.sessions {
-		_ = s.Close()
-	}
-	c.tunMu.Unlock()
+	c.stopTUN()
 	if c.undoRoutes != nil {
 		c.undoRoutes()
 	}
