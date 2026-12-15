@@ -97,3 +97,30 @@ func (m *memoryConn) WritePacket(ctx context.Context, p []byte) error {
 	}
 }
 func (m *memoryConn) Close() error { m.once.Do(func() { close(m.done) }); return nil }
+
+// InterfaceName prefers the actual kernel-assigned name when available.
+func InterfaceName(conn PacketConn, configured string) string {
+	if named, ok := conn.(interface{ Name() string }); ok {
+		if name := named.Name(); name != "" {
+			return name
+		}
+	}
+	return configured
+}
+
+// Reconfigure replaces only configuration owned by the current TUN. Embedders
+// that manage their own interface can implement the same transactional method.
+func Reconfigure(ctx context.Context, conn PacketConn, old, next Config) error {
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	if !next.Configure {
+		return nil
+	}
+	if adapter, ok := conn.(interface {
+		Reconfigure(context.Context, Config, Config) error
+	}); ok {
+		return adapter.Reconfigure(ctx, old, next)
+	}
+	return errors.New("TUN backend cannot replace a live configuration")
+}

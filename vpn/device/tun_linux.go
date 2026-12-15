@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,8 @@ type tun struct {
 	file     *os.File
 	name     string
 	once     sync.Once
+	mu       sync.Mutex
+	closed   bool
 	undo     [][]string
 	cancel   context.CancelFunc
 	closeErr error
@@ -55,40 +58,9 @@ func Open(ctx context.Context, cfg Config) (PacketConn, error) {
 	}
 	t := &tun{file: os.NewFile(uintptr(fd), ifr.Name()), name: ifr.Name()}
 	if cfg.Configure {
-		mtu := cfg.MTU
-		if mtu == 0 {
-			mtu = 1280
-		}
-		if err = t.command(ctx, "ip", "link", "set", "dev", t.name, "mtu", strconv.Itoa(mtu), "up"); err != nil {
-			t.Close()
+		if err = t.apply(ctx, cfg); err != nil {
+			_ = t.Close()
 			return nil, err
-		}
-		for _, addr := range cfg.Addresses {
-			if err = t.add(ctx, []string{"ip", "address", "add", addr, "dev", t.name}, []string{"ip", "address", "del", addr, "dev", t.name}); err != nil {
-				t.Close()
-				return nil, err
-			}
-		}
-		for _, route := range cfg.Routes {
-			family := "-4"
-			if strings.Contains(route, ":") {
-				family = "-6"
-			}
-			if err = t.add(ctx, []string{"ip", family, "route", "add", route, "dev", t.name}, []string{"ip", family, "route", "del", route, "dev", t.name}); err != nil {
-				t.Close()
-				return nil, err
-			}
-		}
-		if len(cfg.DNS) > 0 {
-			args := append([]string{"resolvectl", "dns", t.name}, cfg.DNS...)
-			if err = t.add(ctx, args, []string{"resolvectl", "revert", t.name}); err != nil {
-				t.Close()
-				return nil, err
-			}
-			if err = t.command(ctx, "resolvectl", "domain", t.name, "~."); err != nil {
-				t.Close()
-				return nil, err
-			}
 		}
 	}
 	watchCtx, cancel := context.WithCancel(ctx)
@@ -96,6 +68,91 @@ func Open(ctx context.Context, cfg Config) (PacketConn, error) {
 	go func() { <-watchCtx.Done(); _ = t.Close() }()
 	return t, nil
 }
+func (t *tun) apply(ctx context.Context, cfg Config) error {
+	mtu := cfg.MTU
+	if mtu == 0 {
+		mtu = 1280
+	}
+	if err := t.command(ctx, "ip", "link", "set", "dev", t.name, "mtu", strconv.Itoa(mtu), "up"); err != nil {
+		return err
+	}
+	for _, addr := range cfg.Addresses {
+		if err := t.add(ctx, []string{"ip", "address", "add", addr, "dev", t.name}, []string{"ip", "address", "del", addr, "dev", t.name}); err != nil {
+			return err
+		}
+	}
+	for _, route := range cfg.Routes {
+		family := "-4"
+		if strings.Contains(route, ":") {
+			family = "-6"
+		}
+		if err := t.add(ctx, []string{"ip", family, "route", "add", route, "dev", t.name}, []string{"ip", family, "route", "del", route, "dev", t.name}); err != nil {
+			return err
+		}
+	}
+	if len(cfg.DNS) > 0 {
+		args := append([]string{"resolvectl", "dns", t.name}, cfg.DNS...)
+		if err := t.add(ctx, args, []string{"resolvectl", "revert", t.name}); err != nil {
+			return err
+		}
+		if err := t.command(ctx, "resolvectl", "domain", t.name, "~."); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *tun) reset(ctx context.Context) error {
+	var failures []error
+	var remaining [][]string
+	for i := len(t.undo) - 1; i >= 0; i-- {
+		if err := t.command(ctx, t.undo[i]...); err != nil {
+			failures = append(failures, err)
+			remaining = append(remaining, t.undo[i])
+		}
+	}
+	slices.Reverse(remaining)
+	t.undo = remaining
+	return errors.Join(failures...)
+}
+
+func (t *tun) Reconfigure(ctx context.Context, old, next Config) (err error) {
+	t.mu.Lock()
+	fatal := false
+	defer func() {
+		t.mu.Unlock()
+		if fatal {
+			err = errors.Join(err, t.Close())
+		}
+	}()
+	if t.closed {
+		return os.ErrClosed
+	}
+	// A failed replacement must not strand a partial address, route or DNS
+	// snapshot. Rollback also runs when the handshake context was cancelled.
+	err = t.reset(ctx)
+	if err == nil {
+		err = t.apply(ctx, next)
+	}
+	if err == nil {
+		return nil
+	}
+	rollback, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rollbackErr := t.reset(rollback)
+	if rollbackErr == nil {
+		rollbackErr = t.apply(rollback, old)
+	}
+	if rollbackErr != nil {
+		// A partially restored interface cannot carry another session. Mark it
+		// closed under the lock, then release it before Close takes the lock.
+		t.closed = true
+		fatal = true
+		return errors.Join(err, fmt.Errorf("restore TUN configuration: %w", rollbackErr))
+	}
+	return err
+}
+
 func (t *tun) Name() string { return t.name }
 func (t *tun) ReadPacket(ctx context.Context) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -142,10 +199,10 @@ func (t *tun) Close() error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		for i := len(t.undo) - 1; i >= 0; i-- {
-			_ = t.command(ctx, t.undo[i]...)
-		}
-		t.closeErr = t.file.Close()
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		t.closed = true
+		t.closeErr = errors.Join(t.reset(ctx), t.file.Close())
 	})
 	return t.closeErr
 }
