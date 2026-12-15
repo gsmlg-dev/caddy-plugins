@@ -193,6 +193,40 @@ func isCertificateError(err error) bool {
 	return errors.As(err, &verify) || errors.As(err, &unknown) || errors.As(err, &hostname)
 }
 
+// Native control I/O has no context parameter. Interrupt both directions on
+// cancellation and retire the callback before handing off a live stream.
+func openNative(parent context.Context, conn *quic.Conn, r Remote, o protocol.Open) (*quic.Stream, protocol.Reply, error) {
+	ctx, cancel := context.WithTimeout(parent, time.Duration(r.DialTimeoutMS)*time.Millisecond)
+	defer cancel()
+	var reply protocol.Reply
+	stream, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		return nil, reply, err
+	}
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		stream.CancelRead(0)
+		stream.CancelWrite(0)
+		close(done)
+	})
+	if err = protocol.WriteControl(stream, o); err == nil {
+		err = protocol.ReadControl(stream, &reply)
+	}
+	if !stop() {
+		<-done
+	}
+	if ctx.Err() != nil {
+		return nil, reply, ctx.Err()
+	}
+	if err == nil {
+		err = protocol.ValidateReply(o, reply)
+	}
+	if err != nil {
+		return nil, reply, err
+	}
+	return stream, reply, nil
+}
+
 // DialPacket opens an IP or UDP association. A separate connection per
 // association isolates cancellation and receive queues; pooling is optional.
 func DialPacket(ctx context.Context, remote Remote, mode, target string, mtu int) (PacketSession, error) {
@@ -224,22 +258,12 @@ func DialPacket(ctx context.Context, remote Remote, mode, target string, mtu int
 		}
 	}()
 	if c.protocol == "quic" {
-		str, err := c.q.OpenStreamSync(ctx)
+		str, reply, err := openNative(life, c.q, r, o)
 		if err != nil {
 			return nil, err
 		}
 		s.stream = str
-		_ = str.SetDeadline(time.Now().Add(time.Duration(r.DialTimeoutMS) * time.Millisecond))
-		if err = protocol.WriteControl(str, o); err != nil {
-			return nil, err
-		}
-		if err = protocol.ReadControl(str, &s.info); err != nil {
-			return nil, err
-		}
-		if err = protocol.ValidateReply(o, s.info); err != nil {
-			return nil, err
-		}
-		_ = str.SetDeadline(time.Time{})
+		s.info = reply
 		go func() { _, e := io.Copy(io.Discard, str); s.fail(e) }()
 		go s.readDatagrams(c.q.ReceiveDatagram)
 	} else {
@@ -657,20 +681,10 @@ func DialTCP(ctx context.Context, remote Remote, target string) (net.Conn, error
 	}
 	var stream io.ReadWriteCloser
 	if c.protocol == "quic" {
-		var reply protocol.Reply
-		str, e := c.q.OpenStreamSync(ctx)
-		err = e
+		var str *quic.Stream
+		str, _, err = openNative(ctx, c.q, r, o)
 		if err == nil {
 			stream = str
-			_ = str.SetDeadline(time.Now().Add(time.Duration(r.DialTimeoutMS) * time.Millisecond))
-			err = protocol.WriteControl(str, o)
-			if err == nil {
-				err = protocol.ReadControl(str, &reply)
-			}
-			if err == nil {
-				err = protocol.ValidateReply(o, reply)
-			}
-			_ = str.SetDeadline(time.Time{})
 		}
 	} else {
 		var hs *httpStream
