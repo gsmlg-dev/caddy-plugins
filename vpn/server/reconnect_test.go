@@ -15,6 +15,14 @@ import (
 )
 
 func TestAuthenticatedIPReconnectReplacesStaleAssociation(t *testing.T) {
+	for name, managed := range map[string]bool{"association-owned": false, "server-owned": true} {
+		t.Run(name, func(t *testing.T) {
+			testAuthenticatedIPReconnectReplacesStaleAssociation(t, managed)
+		})
+	}
+}
+
+func testAuthenticatedIPReconnectReplacesStaleAssociation(t *testing.T, managed bool) {
 	serverTLS, clientTLS := testTLS(t)
 	engine, err := New(testConfig(), serverTLS)
 	if err != nil {
@@ -46,6 +54,14 @@ func TestAuthenticatedIPReconnectReplacesStaleAssociation(t *testing.T) {
 			}
 		}()
 		return &trackedPacketBackend{PacketConn: a, onClose: func() { activeBackends.Add(-1) }}, nil
+	}
+	if managed {
+		if err := engine.StartDevices(); err != nil {
+			t.Fatal(err)
+		}
+		if activeBackends.Load() != 1 {
+			t.Fatal("service startup did not open the TUN before a client connected")
+		}
 	}
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -107,6 +123,27 @@ func TestAuthenticatedIPReconnectReplacesStaleAssociation(t *testing.T) {
 	}
 	if activeBackends.Load() != 1 {
 		t.Fatal("replacement did not retain exactly one device")
+	}
+	_ = freshStream.Close()
+	_ = fresh.CloseWithError(0, "")
+	for {
+		engine.mu.Lock()
+		active := len(engine.ipSessions)
+		engine.mu.Unlock()
+		if active == 0 {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("disconnected client's association was not released")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	wantBackends := int64(0)
+	if managed {
+		wantBackends = 1
+	}
+	if activeBackends.Load() != wantBackends {
+		t.Fatal("device lifetime did not match its configured owner")
 	}
 	if err = engine.Close(); err != nil {
 		t.Fatal(err)

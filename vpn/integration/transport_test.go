@@ -119,6 +119,9 @@ func startEndpoint(t *testing.T, withUDP bool) client.Remote {
 		}()
 		return a, nil
 	}
+	if err := engine.StartDevices(); err != nil {
+		t.Fatal(err)
+	}
 	httpServer := httptest.NewUnstartedServer(engine)
 	httpServer.EnableHTTP2 = true
 	httpServer.TLS = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}

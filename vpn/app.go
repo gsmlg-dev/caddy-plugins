@@ -35,6 +35,7 @@ type App struct {
 	tlsApp       *caddytls.TLS
 	automate     map[string]struct{}
 	cleanup      sync.Once
+	cleanupErr   error
 }
 
 func (*App) CaddyModule() caddy.ModuleInfo {
@@ -145,10 +146,10 @@ func (a *App) Cleanup() error {
 			releaseClient(c)
 		}
 		for _, s := range a.serverLeases {
-			s.release()
+			a.cleanupErr = errors.Join(a.cleanupErr, s.release())
 		}
 	})
-	return nil
+	return a.cleanupErr
 }
 
 type serverGeneration struct {
@@ -171,6 +172,7 @@ type serverLease struct {
 	config  server.Config
 	tls     *tls.Config
 	once    sync.Once
+	err     error
 }
 
 var runtimes = struct {
@@ -205,11 +207,21 @@ func (l *serverLease) activate() error {
 	if err := r.engine.Configure(l.config, l.tls); err != nil {
 		return err
 	}
+	var pc net.PacketConn
 	if l.config.Listen != "" && r.standalone == nil {
-		pc, err := net.ListenPacket("udp", l.config.Listen)
+		var err error
+		pc, err = net.ListenPacket("udp", l.config.Listen)
 		if err != nil {
 			return err
 		}
+	}
+	if err := r.engine.StartDevices(); err != nil {
+		if pc != nil {
+			err = errors.Join(err, pc.Close())
+		}
+		return err
+	}
+	if pc != nil {
 		r.standalone = pc
 		go func() { _ = r.engine.ServeQUIC(pc, nil) }()
 	}
@@ -218,10 +230,15 @@ func (l *serverLease) activate() error {
 	r.engine.SetEnabled(true)
 	return nil
 }
-func (l *serverLease) release() {
+func (l *serverLease) release() error {
 	l.once.Do(func() {
 		r := l.runtime
+		defer releaseServer(r)
 		r.mu.Lock()
+		defer r.mu.Unlock()
+		if _, active := r.generations[l]; !active {
+			return
+		}
 		delete(r.generations, l)
 		var newest *serverGeneration
 		for _, g := range r.generations {
@@ -233,12 +250,13 @@ func (l *serverLease) release() {
 		if newest == nil {
 			r.engine.SetEnabled(false)
 			r.engine.Revoke()
+			// The UDP wrapper may outlive the last active VPN configuration.
+			l.err = r.engine.StopDevices()
 		} else {
-			_ = r.engine.Configure(newest.config, newest.tls)
+			l.err = r.engine.Configure(newest.config, newest.tls)
 		}
-		r.mu.Unlock()
-		releaseServer(r)
 	})
+	return l.err
 }
 func retainServer(r *serverRuntime) { runtimes.Lock(); r.refs++; runtimes.Unlock() }
 func releaseServer(r *serverRuntime) {

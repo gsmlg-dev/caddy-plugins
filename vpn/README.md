@@ -172,11 +172,20 @@ ACL check, and only the checked numeric address is dialed. Source-routing header
 are rejected; port-restricted IP identities also reject fragmented traffic that
 cannot be safely checked against a port allowlist.
 
-An identity represents one IP device. A newly authenticated IP association
-replaces that identity's stale association, closing its old TUN before creating
-the replacement. This permits reconnecting over H2 while an unreachable QUIC
-connection would otherwise remain alive until its idle timeout. Different
-devices must use different identities and different assigned addresses.
+Caddy opens one TUN per identity with `ip` mode when the VPN server starts,
+even before a client connects. The interface stays up across disconnects
+and transport changes. A new authenticated association replaces the old
+association on the same interface. Packets arriving without an attached
+client are discarded. The last active server configuration releases the TUN
+on shutdown. TCP/UDP-only identities need no TUN or network administration
+privileges.
+
+Use a different identity and assigned address for each device. For a pair of
+interfaces on the same subnet, the server's `device.addresses` and the client's
+`tun.addresses` can use a subnet prefix such as `/24`. The server's identity
+`addresses` still authorizes the individual client address as a `/32`. Linux
+installs the connected subnet route when it adds the interface address, so
+omit that prefix from the explicit route lists.
 
 ## TUN and MTU
 
@@ -204,12 +213,12 @@ owner's TUN or proxy listeners. A shared server engine outlives the configuratio
 generation that first created its UDP wrapper and follows the physical socket's
 lifetime.
 
-Identity or ACL changes update the server and revoke existing authenticated
-sessions so the new policy applies on reconnect. Unrelated reloads preserve the
-runtime. Changing a running server's listener/SNI ownership requires a restart;
-the loader rejects changes to those server fields. Changing the packet wrapper's
-server selection also requires a restart because Caddy retains wrappers for a
-reused UDP socket.
+Token or ACL changes revoke existing authenticated sessions so the new policy
+applies on reconnect. Unrelated reloads preserve the interfaces and sessions.
+Changing the set of IP identities, their TUN configuration, the server MTU
+for those interfaces, or listener/SNI ownership requires a restart. Changing
+the packet wrapper's server selection also requires a restart because Caddy
+retains wrappers for a reused UDP socket.
 Changing an existing client's resource configuration requires removing that
 client before loading its replacement, or restarting Caddy. This prevents two
 configurations from simultaneously owning the same TUN/default route.

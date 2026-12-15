@@ -27,6 +27,9 @@ type BackendFactory func(context.Context, string, device.Config) (device.PacketC
 type Engine struct {
 	// Set BackendFactory before serving. The default opens a platform TUN.
 	BackendFactory BackendFactory
+	deviceMu       sync.RWMutex
+	devicesManaged bool
+	devices        map[string]*ownedDevice
 	Resolver       *net.Resolver
 	Dialer         net.Dialer
 	config         atomic.Pointer[configuration]
@@ -40,6 +43,7 @@ type Engine struct {
 	ipSessions     map[string]*association
 	ipLocks        map[string]*sync.Mutex
 	closeOnce      sync.Once
+	closeErr       error
 	done           chan struct{}
 	requests       sync.WaitGroup
 	httpRequests   map[uint64]context.CancelFunc
@@ -75,6 +79,11 @@ func (e *Engine) Configure(c Config, tc *tls.Config) error {
 	}
 	if tc == nil {
 		return errors.New("TLS configuration required")
+	}
+	e.deviceMu.Lock()
+	defer e.deviceMu.Unlock()
+	if e.devices != nil && !reflect.DeepEqual(ipDeviceConfigs(e.config.Load()), ipDeviceConfigs(cc)) {
+		return errors.New("changing running VPN devices requires restarting the server")
 	}
 	previous := e.config.Load()
 	e.config.Store(cc)
@@ -208,9 +217,10 @@ func (e *Engine) Close() error {
 			_ = l.Close()
 			_ = t.Close()
 		}
+		e.closeErr = e.StopDevices()
 		e.requests.Wait()
 	})
-	return nil
+	return e.closeErr
 }
 
 // Revoke closes authenticated sessions after identity or policy changes while
@@ -369,6 +379,15 @@ func (e *Engine) openAssociation(ctx context.Context, i *identity, open protocol
 		e.mu.Unlock()
 		lock.Lock()
 		defer lock.Unlock()
+		// Do not let a policy reload or device shutdown split takeover and
+		// publication of a new session. Other identities can attach in parallel.
+		e.deviceMu.RLock()
+		defer e.deviceMu.RUnlock()
+		current, err := e.authorize(open)
+		if err != nil || current.name != i.name {
+			return nil, errors.New("IP authorization changed")
+		}
+		i = current
 		e.mu.Lock()
 		previous := e.ipSessions[i.name]
 		e.mu.Unlock()
@@ -403,9 +422,17 @@ func (e *Engine) openAssociation(ctx context.Context, i *identity, open protocol
 		reply.Addresses = append([]string(nil), i.config.Addresses...)
 		reply.Routes = append([]string(nil), i.config.Routes...)
 		reply.DNS = append([]string(nil), i.config.DNS...)
-		cfg := i.config.Device
-		cfg.MTU = reply.MTU
-		backend, err = e.BackendFactory(ctx, i.name, cfg)
+		if e.devicesManaged {
+			if owned := e.devices[i.name]; owned != nil {
+				backend, err = owned.attach()
+			} else {
+				err = errors.New("VPN devices are not running")
+			}
+		} else {
+			cfg := i.config.Device
+			cfg.MTU = reply.MTU
+			backend, err = e.BackendFactory(ctx, i.name, cfg)
+		}
 	} else if open.Mode == "udp" {
 		var target string
 		target, err = i.resolve(ctx, e.Resolver, open.Target)
