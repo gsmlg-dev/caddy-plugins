@@ -207,7 +207,28 @@ async fn run(engine: Arc<Engine>) -> Result<()> {
     if tasks.is_empty() {
         bail!("run requires at least one configured inbound");
     }
-    tokio::select! {result=tasks.join_next()=>{result.context("all inbound tasks exited")???;bail!("inbound exited unexpectedly");},signal=tokio::signal::ctrl_c()=>{signal?;tasks.abort_all();while tasks.join_next().await.is_some(){};Ok(())}}
+    let result = tokio::select! {
+        result=tasks.join_next()=>{
+            match result {Some(Ok(Err(error)))=>Err(error), Some(Err(error))=>Err(error.into()), _=>Err(anyhow::anyhow!("inbound exited unexpectedly"))}
+        },
+        signal=stop_signal()=>signal,
+    };
+    engine.events.begin_shutdown();
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    engine.events.shutdown().await;
+    result
+}
+async fn stop_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {signal=tokio::signal::ctrl_c()=>signal?,_=terminate.recv()=>{}}
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await?;
+    Ok(())
 }
 fn decode_hex(value: &str) -> Result<Vec<u8>> {
     if !value.len().is_multiple_of(2)

@@ -25,6 +25,12 @@ pub struct Outbound {
     pub protocols: Vec<String>,
     #[serde(default = "dial_timeout")]
     pub dial_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub on_connect: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub on_disconnect: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mdns: Option<crate::mdns::Config>,
 }
 fn protocols() -> Vec<String> {
     vec!["quic".into(), "h3".into(), "h2".into()]
@@ -170,6 +176,21 @@ impl Config {
             {
                 bail!("outbound {name}: allow_ping_from requires a unicast peer address");
             }
+            if let Some(mdns) = &o.mdns {
+                mdns.validate()?;
+                let tun = self.tun.as_ref().context("mDNS requires a TUN inbound")?;
+                if mdns.interfaces[0] != tun.name {
+                    bail!("mDNS first interface must match the VPN TUN name");
+                }
+            }
+            if self.tun.is_none() && (!o.on_connect.is_empty() || !o.on_disconnect.is_empty()) {
+                bail!("outbound {name}: session hooks require a local TUN inbound");
+            }
+            for path in [&o.on_connect, &o.on_disconnect] {
+                if !path.is_empty() && (!Path::new(path).is_absolute() || path.contains('\0')) {
+                    bail!("outbound {name}: session hooks require absolute executable paths");
+                }
+            }
             if o.protocols.is_empty()
                 || o.protocols
                     .iter()
@@ -310,4 +331,31 @@ pub fn split_host_port(value: &str) -> Result<(String, u16)> {
         bail!("port must be nonzero");
     }
     Ok((host.to_owned(), port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_hooks_require_a_local_tun() {
+        for hook in ["on_connect", "on_disconnect"] {
+            let mut outbound = serde_json::json!({"address":"127.0.0.1:443","server_name":"vpn.test","token":"secret"});
+            outbound[hook] = "/administrator/session-hook".into();
+            let mut config: Config = serde_json::from_value(
+                serde_json::json!({"outbounds":{"edge":outbound},"default_outbound":"edge"}),
+            )
+            .unwrap();
+            assert!(config.validate().unwrap_err().to_string().contains("TUN"));
+            config.tun = Some(Tun {
+                name: "vpn0".into(),
+                mtu: 1280,
+                addresses: vec![],
+                routes: vec![],
+                dns: vec![],
+                configure: false,
+            });
+            config.validate().unwrap();
+        }
+    }
 }

@@ -20,6 +20,13 @@ use tokio::{
 pub trait PacketDevice: Send + Sync {
     async fn read_packet(&self) -> Result<Bytes>;
     async fn write_packet(&self, packet: &[u8]) -> Result<()>;
+    async fn reconfigure(
+        &self,
+        _previous: &crate::config::Tun,
+        _next: &crate::config::Tun,
+    ) -> Result<()> {
+        bail!("packet device does not support changing negotiated configuration")
+    }
 }
 
 /// A bounded packet device pair for integration tests and mobile VPN embedders.
@@ -66,28 +73,20 @@ pub async fn run(engine: Arc<Engine>) -> Result<()> {
         .tun
         .clone()
         .context("missing TUN configuration")?;
-    let (name, remote) = engine.select(&engine.config.default_outbound).await?;
+    let (name, remote) = engine.select_ip(&engine.config.default_outbound).await?;
     let remote = remote.context(
         "TUN default outbound must select a VPN endpoint for primary address assignment",
     )?;
-    let primary = tokio::time::timeout(Duration::from_secs(15), remote.ip(config.mtu))
-        .await
-        .context("primary IP association timeout")??;
+    let primary = tokio::time::timeout(
+        Duration::from_secs(15),
+        open_ip(&engine, &name, &*remote, config.mtu),
+    )
+    .await
+    .context("primary IP association timeout")??;
     if primary.info.mtu != 1280 {
         bail!("peer did not assign the v1 MTU 1280 profile");
     }
-    if config.addresses.is_empty() {
-        config.addresses = primary.info.addresses.clone();
-    }
-    if config.routes.is_empty() {
-        config.routes = primary.info.routes.clone();
-    }
-    if config.dns.is_empty() {
-        config.dns = primary.info.dns.clone();
-    }
-    if config.addresses.is_empty() {
-        bail!("VPN peer assigned no IP addresses");
-    }
+    config = effective_config(&config, &primary.info, &engine.config.outbounds[&name])?;
     let direct = if let Some(cfg) = &engine.config.direct_device {
         Some(crate::platform::Device::open(cfg).await? as Arc<dyn PacketDevice>)
     } else {
@@ -95,7 +94,7 @@ pub async fn run(engine: Arc<Engine>) -> Result<()> {
     };
     let device = crate::platform::Device::open(&config).await?;
     tracing::info!(device=%config.name,protocol=primary.protocol,outbound=%name,"TUN ready");
-    route(engine, device, name, primary, direct).await
+    route_configured(engine, device, name, primary, direct, Some(config)).await
 }
 #[cfg(not(target_os = "linux"))]
 pub async fn run(_engine: Arc<Engine>) -> Result<()> {
@@ -104,10 +103,98 @@ pub async fn run(_engine: Arc<Engine>) -> Result<()> {
     )
 }
 
+fn effective_config(
+    local: &crate::config::Tun,
+    info: &Reply,
+    outbound: &crate::config::Outbound,
+) -> Result<crate::config::Tun> {
+    let mut config = local.clone();
+    let capability = |name: &str| info.capabilities.iter().any(|value| value == name);
+    if capability("dhcpv4") {
+        let lease: ipnet::IpNet = info
+            .addresses
+            .first()
+            .context("DHCP peer assigned no IPv4 address")?
+            .parse()?;
+        if !lease.addr().is_ipv4() || lease.prefix_len() != 32 {
+            bail!("DHCP peer must assign an individual IPv4 /32 first");
+        }
+        if let IpAddr::V4(address) = lease.addr()
+            && (address.is_unspecified()
+                || address.is_loopback()
+                || address.is_link_local()
+                || address.is_multicast()
+                || address.is_broadcast())
+        {
+            bail!("DHCP peer assigned an invalid client address");
+        }
+        for local in &config.addresses {
+            let local: ipnet::IpNet = local.parse()?;
+            if local.addr().is_ipv4() && local.addr() != lease.addr() {
+                bail!("explicit TUN IPv4 address conflicts with DHCP lease");
+            }
+        }
+        if !config.addresses.is_empty()
+            && !config.addresses.iter().any(|value| {
+                value
+                    .parse::<ipnet::IpNet>()
+                    .is_ok_and(|prefix| prefix.addr().is_ipv4())
+            })
+        {
+            config.addresses.insert(0, lease.to_string());
+        }
+    }
+    if config.addresses.is_empty() {
+        config.addresses = info.addresses.clone();
+    }
+    if config.addresses.is_empty() {
+        bail!("VPN peer assigned no IP addresses");
+    }
+    if config.routes.is_empty() {
+        if capability("dhcp-routes") {
+            let outer = outbound
+                .address
+                .parse::<std::net::SocketAddr>()
+                .ok()
+                .map(|addr| addr.ip());
+            for raw in &info.routes {
+                let route: ipnet::IpNet = raw.parse()?;
+                if route.prefix_len() == 0
+                    || outer.is_none()
+                    || outer.is_some_and(|ip| route.contains(&ip))
+                {
+                    bail!("DHCP route would replace the default or VPN outer path");
+                }
+            }
+        }
+        config.routes = info.routes.clone();
+    }
+    if config.dns.is_empty() && !capability("dhcp-dns") {
+        config.dns = info.dns.clone();
+    }
+    Ok(config)
+}
+
 struct Session {
     send: mpsc::Sender<Bytes>,
     addresses: Vec<String>,
     generation: u64,
+    lease_ipv4: Option<IpAddr>,
+    quic_connection: Option<quinn::Connection>,
+    _events: Option<crate::events::Session>,
+    _discovery: Option<crate::transport::TaskGuard>,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        drop(self._discovery.take());
+        if let Some(mut events) = self._events.take() {
+            let cause = self
+                .quic_connection
+                .as_ref()
+                .and_then(|connection| connection.close_reason());
+            events.disconnect(crate::transport::quic_disconnect_reason(cause.as_ref()));
+        }
+    }
 }
 struct Binding {
     outbound: String,
@@ -129,6 +216,20 @@ pub async fn route(
     primary: PacketTunnel,
     direct: Option<Arc<dyn PacketDevice>>,
 ) -> Result<()> {
+    route_configured(engine, device, primary_name, primary, direct, None).await
+}
+
+async fn route_configured(
+    engine: Arc<Engine>,
+    device: Arc<dyn PacketDevice>,
+    primary_name: String,
+    mut primary: PacketTunnel,
+    direct: Option<Arc<dyn PacketDevice>>,
+    mut effective: Option<crate::config::Tun>,
+) -> Result<()> {
+    let primary_outbound = primary_name.clone();
+    let discovery = start_discovery(&engine, &primary_name, &mut primary).await?;
+    let event = session_events(&engine, &primary_name, &primary).await?;
     let mut sessions: HashMap<String, Session> = HashMap::new();
     let mut tasks = JoinSet::new();
     let (incoming, mut receive) = mpsc::channel(512);
@@ -140,6 +241,8 @@ pub async fn route(
         primary_name,
         primary,
         generation,
+        event,
+        discovery,
     );
     if let Some(direct) = direct {
         generation += 1;
@@ -155,6 +258,8 @@ pub async fn route(
             "direct".into(),
             device_tunnel(direct, config.mtu, config.addresses.clone()),
             generation,
+            None,
+            None,
         );
     }
     let mut flows: HashMap<Flow, Binding> = HashMap::new();
@@ -172,13 +277,28 @@ pub async fn route(
                     let mut meta=Metadata{src_ip:key.src.to_string(),dst_ip:key.dst.to_string(),src_port:key.src_port,dst_port:key.dst_port,network:parsed.network.into(),inbound:"tun".into(),..Default::default()};
                     meta.domain=engine.domain_for(key.dst,now);
                     if key.protocol==17&&key.dst_port==53&& let Some(message)=dns_message(&packet,&parsed)&& let Some(question)=message.queries().first(){meta.domain=question.name().to_utf8().trim_end_matches('.').to_ascii_lowercase();}
-                    let decision=engine.policy.decide(&meta);let selection=engine.select(&decision.outbound).await;let Ok((name,remote))=selection else{continue};
+                    let decision=engine.policy.decide(&meta);let selection=engine.select_ip(&decision.outbound).await;let Ok((name,remote))=selection else{continue};
+                    if sessions.get(&name).is_some_and(|session|session.send.is_closed()) {
+                        sessions.remove(&name);flows.retain(|_,binding|binding.outbound!=name);reverse.retain(|(outbound,_),_|outbound!=&name);pending_dns.requests.retain(|(flow,_),_|flows.contains_key(flow));
+                    }
                     if !sessions.contains_key(&name){
                         let Some(remote)=remote else{continue};
-                        let association=tokio::time::timeout(Duration::from_secs(15),remote.ip(1280)).await;
-                        let Ok(Ok(tunnel))=association else{engine.mark_unhealthy(&name);continue};generation+=1;attach(&mut sessions,&mut tasks,&incoming,name.clone(),tunnel,generation);
+                        let association=tokio::time::timeout(Duration::from_secs(15),open_ip(&engine,&name,&*remote,1280)).await;
+                        let Ok(Ok(mut tunnel))=association else{continue};
+                        if name==primary_outbound && let Some(previous)=effective.as_ref() {
+                            let next=effective_config(engine.config.tun.as_ref().context("missing TUN configuration")?, &tunnel.info, &engine.config.outbounds[&name])?;
+                            if previous.addresses!=next.addresses || previous.routes!=next.routes || previous.dns!=next.dns {
+                                device.reconfigure(previous,&next).await.context("replace negotiated TUN configuration")?;
+                                effective=Some(next);
+                            }
+                        }
+                        let discovery=start_discovery(&engine,&name,&mut tunnel).await?;
+                        let event=session_events(&engine,&name,&tunnel).await?;
+                        generation+=1;attach(&mut sessions,&mut tasks,&incoming,name.clone(),tunnel,generation,event,discovery);
                     }
-                    let session=&sessions[&name];let source=if name=="direct"{key.src}else{let Ok(source)=assigned_source(&session.addresses,key.src)else{continue};source};
+                    let session=&sessions[&name];
+                    if name==primary_outbound && key.src.is_ipv4() && session.lease_ipv4.is_some_and(|lease|lease!=key.src){continue;}
+                    let source=if name=="direct"{key.src}else{let Ok(source)=assigned_source(&session.addresses,key.src)else{continue};source};
                     let reverse_key=Flow{src:key.dst,dst:source,src_port:key.dst_port,dst_port:key.src_port,protocol:key.protocol};
                     if reverse.contains_key(&(name.clone(),reverse_key.clone())){continue;}
                     reverse.insert((name.clone(),reverse_key.clone()),key.clone());flows.insert(key.clone(),Binding{outbound:name,source,reverse:reverse_key,last:now});
@@ -207,7 +327,7 @@ pub async fn route(
                     device.write_packet(&packet).await?;
                 },
                 Some(Incoming::Closed(name,id))=>{
-                    if sessions.get(&name).is_some_and(|s|s.generation==id){sessions.remove(&name);engine.mark_unhealthy(&name);flows.retain(|_,b|b.outbound!=name);reverse.retain(|(outbound,_),_|outbound!=&name);pending_dns.requests.retain(|(flow,_),_|flows.contains_key(flow));tracing::warn!(outbound=%name,"IP association closed; subsequent flows may reconnect");}
+                    if sessions.get(&name).is_some_and(|s|s.generation==id){sessions.remove(&name);flows.retain(|_,b|b.outbound!=name);reverse.retain(|(outbound,_),_|outbound!=&name);pending_dns.requests.retain(|(flow,_),_|flows.contains_key(flow));tracing::warn!(outbound=%name,"IP association closed; subsequent flows may reconnect");}
                 },None=>bail!("all packet associations closed"),
             },
             _=expire.tick()=>{let now=Instant::now();expire_flows(&mut flows,&mut reverse,now);pending_dns.requests.retain(|_,request|request.expires>now);},
@@ -311,6 +431,84 @@ impl PendingDns {
         true
     }
 }
+async fn open_ip(
+    engine: &Engine,
+    name: &str,
+    remote: &dyn crate::transport::Remote,
+    mtu: u32,
+) -> Result<PacketTunnel> {
+    if let Some(mdns) = engine
+        .config
+        .outbounds
+        .get(name)
+        .and_then(|outbound| outbound.mdns.as_ref())
+    {
+        remote.ip_with_discovery(mtu, &mdns.offer()?).await
+    } else {
+        remote.ip(mtu).await
+    }
+}
+async fn start_discovery(
+    engine: &Engine,
+    name: &str,
+    tunnel: &mut PacketTunnel,
+) -> Result<Option<crate::transport::TaskGuard>> {
+    let Some(config) = engine
+        .config
+        .outbounds
+        .get(name)
+        .and_then(|outbound| outbound.mdns.as_ref())
+    else {
+        return Ok(None);
+    };
+    let Some(selection) = crate::mdns::Selection::accepted(config, &tunnel.info.capabilities)?
+    else {
+        return Ok(None);
+    };
+    let channel = tunnel
+        .discovery
+        .take()
+        .context("selected mDNS channel is missing")?;
+    Ok(Some(crate::mdns::start(config, selection, channel).await?))
+}
+
+async fn session_events(
+    engine: &Engine,
+    name: &str,
+    tunnel: &PacketTunnel,
+) -> Result<Option<crate::events::Session>> {
+    let Some(config) = engine.config.outbounds.get(name) else {
+        return Ok(None);
+    };
+    let interface = engine
+        .config
+        .tun
+        .as_ref()
+        .map(|tun| tun.name.clone())
+        .unwrap_or_default();
+    let client_ip = tunnel
+        .info
+        .addresses
+        .first()
+        .and_then(|value| value.parse::<ipnet::IpNet>().ok())
+        .map(|prefix| prefix.addr().to_string())
+        .unwrap_or_default();
+    engine
+        .events
+        .connect(
+            name,
+            config,
+            crate::events::Metadata {
+                session_id: tunnel.info.session_id.clone(),
+                interface,
+                client_ip,
+                remote_addr: tunnel.remote_addr.clone(),
+                protocol: tunnel.protocol.into(),
+            },
+        )
+        .await
+}
+
 fn attach(
     sessions: &mut HashMap<String, Session>,
     tasks: &mut JoinSet<()>,
@@ -318,6 +516,8 @@ fn attach(
     name: String,
     mut tunnel: PacketTunnel,
     generation: u64,
+    events: Option<crate::events::Session>,
+    discovery: Option<crate::transport::TaskGuard>,
 ) {
     sessions.insert(
         name.clone(),
@@ -325,11 +525,31 @@ fn attach(
             send: tunnel.send.clone(),
             addresses: tunnel.info.addresses.clone(),
             generation,
+            lease_ipv4: if tunnel
+                .info
+                .capabilities
+                .iter()
+                .any(|value| value == "dhcpv4")
+            {
+                tunnel
+                    .info
+                    .addresses
+                    .first()
+                    .and_then(|value| value.parse::<ipnet::IpNet>().ok())
+                    .map(|prefix| prefix.addr())
+            } else {
+                None
+            },
+            quic_connection: tunnel.quic_connection.clone(),
+            _events: events,
+            _discovery: discovery,
         },
     );
     let incoming = incoming.clone();
     tasks.spawn(async move {
+        let mut last_data = Instant::now();
         while let Some(packet) = tunnel.receive.recv().await {
+            last_data = Instant::now();
             if incoming
                 .send(Incoming::Packet(name.clone(), generation, packet))
                 .await
@@ -337,6 +557,10 @@ fn attach(
             {
                 return;
             }
+        }
+        let cause = tunnel.quic_connection.as_ref().and_then(|connection| connection.close_reason());
+        if let Some(elapsed) = crate::transport::quic_timeout_elapsed(cause.as_ref(), last_data, Instant::now()) {
+            tracing::warn!(outbound=%name,protocol=tunnel.protocol,session_id=%tunnel.info.session_id,last_data_elapsed_ms=elapsed.as_millis() as u64,"VPN transport timeout confirmed");
         }
         let _ = incoming.send(Incoming::Closed(name, generation)).await;
     });
@@ -410,6 +634,299 @@ mod tests {
     }
 
     #[test]
+    fn leased_configuration_rejects_static_conflicts_and_outer_routes() -> Result<()> {
+        let cfg = ping_config("10.77.0.1")?;
+        let mut info = Reply {
+            version: 1,
+            status: "ok".into(),
+            mtu: 1280,
+            addresses: vec!["10.77.0.3/32".into()],
+            capabilities: vec!["dhcpv4".into()],
+            ..Default::default()
+        };
+        assert!(
+            effective_config(cfg.tun.as_ref().unwrap(), &info, &cfg.outbounds["edge"]).is_err()
+        );
+        let mut local = cfg.tun.clone().unwrap();
+        local.addresses.clear();
+        local.addresses = vec!["fd00::2/64".into()];
+        assert_eq!(
+            effective_config(&local, &info, &cfg.outbounds["edge"])?.addresses,
+            ["10.77.0.3/32", "fd00::2/64"]
+        );
+        local.addresses.clear();
+        for invalid in [
+            "0.0.0.0/32",
+            "224.0.0.1/32",
+            "127.0.0.1/32",
+            "169.254.1.1/32",
+            "10.77.0.0/24",
+        ] {
+            info.addresses = vec![invalid.into()];
+            assert!(effective_config(&local, &info, &cfg.outbounds["edge"]).is_err());
+        }
+        info.addresses = vec!["10.77.0.3/32".into()];
+        info.dns = vec!["192.0.2.53".into()];
+        info.capabilities.push("dhcp-dns".into());
+        assert!(
+            effective_config(&local, &info, &cfg.outbounds["edge"])?
+                .dns
+                .is_empty()
+        );
+        info.routes = vec!["0.0.0.0/0".into()];
+        info.capabilities.push("dhcp-routes".into());
+        assert!(effective_config(&local, &info, &cfg.outbounds["edge"]).is_err());
+        info.routes = vec!["127.0.0.0/8".into()];
+        assert!(effective_config(&local, &info, &cfg.outbounds["edge"]).is_err());
+        info.routes = vec!["192.0.2.0/24".into()];
+        assert_eq!(
+            effective_config(&local, &info, &cfg.outbounds["edge"])?.addresses,
+            ["10.77.0.3/32"]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reconnect_updates_primary_device_before_forwarding_new_lease() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct ChangingDevice {
+            inner: Arc<dyn PacketDevice>,
+            changed: Arc<AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl PacketDevice for ChangingDevice {
+            async fn read_packet(&self) -> Result<Bytes> {
+                self.inner.read_packet().await
+            }
+            async fn write_packet(&self, packet: &[u8]) -> Result<()> {
+                self.inner.write_packet(packet).await
+            }
+            async fn reconfigure(
+                &self,
+                previous: &crate::config::Tun,
+                next: &crate::config::Tun,
+            ) -> Result<()> {
+                assert_eq!(previous.addresses, ["10.77.0.2/32"]);
+                assert_eq!(next.addresses, ["10.77.0.3/32"]);
+                self.changed.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        struct LeaseRemote {
+            changed: Arc<AtomicBool>,
+            forwarded: mpsc::Sender<Bytes>,
+        }
+        #[async_trait::async_trait]
+        impl Remote for LeaseRemote {
+            fn protocol(&self) -> &'static str {
+                "memory"
+            }
+            fn closed(&self) -> bool {
+                false
+            }
+            async fn ip(&self, _mtu: u32) -> Result<PacketTunnel> {
+                let (tx, mut outgoing) = mpsc::channel::<Bytes>(8);
+                let (incoming, receive) = mpsc::channel(8);
+                let changed = self.changed.clone();
+                let forwarded = self.forwarded.clone();
+                let task = tokio::spawn(async move {
+                    let _incoming = incoming;
+                    while let Some(packet) = outgoing.recv().await {
+                        assert!(
+                            changed.load(Ordering::SeqCst),
+                            "forwarded before replacing leased address"
+                        );
+                        let _ = forwarded.send(packet).await;
+                    }
+                });
+                Ok(PacketTunnel::new(
+                    tx,
+                    receive,
+                    Reply {
+                        version: 1,
+                        status: "ok".into(),
+                        mtu: 1280,
+                        addresses: vec!["10.77.0.3/32".into()],
+                        capabilities: vec!["dhcpv4".into()],
+                        ..Default::default()
+                    },
+                    "memory",
+                    vec![task],
+                ))
+            }
+            async fn udp(&self, _target: &str) -> Result<PacketTunnel> {
+                unreachable!()
+            }
+            async fn tcp(&self, _target: &str) -> Result<Stream> {
+                unreachable!()
+            }
+        }
+        let mut cfg = ping_config("10.77.0.1")?;
+        cfg.tun.as_mut().unwrap().addresses.clear();
+        cfg.tun.as_mut().unwrap().configure = true;
+        let initial = Reply {
+            version: 1,
+            status: "ok".into(),
+            mtu: 1280,
+            addresses: vec!["10.77.0.2/32".into()],
+            capabilities: vec!["dhcpv4".into()],
+            ..Default::default()
+        };
+        let effective =
+            effective_config(cfg.tun.as_ref().unwrap(), &initial, &cfg.outbounds["edge"])?;
+        let engine = Engine::new(cfg)?;
+        let changed = Arc::new(AtomicBool::new(false));
+        let (forwarded, mut packets) = mpsc::channel(8);
+        engine
+            .inject_remote(
+                "edge",
+                Arc::new(LeaseRemote {
+                    changed: changed.clone(),
+                    forwarded,
+                }),
+            )
+            .await;
+        let (device, host) = memory_pair(8);
+        let device = Arc::new(ChangingDevice {
+            inner: device,
+            changed: changed.clone(),
+        });
+        let (send, _outgoing) = mpsc::channel(8);
+        let (close, receive) = mpsc::channel(8);
+        let primary = PacketTunnel::new(send, receive, initial, "memory", vec![]);
+        let task = tokio::spawn(route_configured(
+            engine.clone(),
+            device,
+            "edge".into(),
+            primary,
+            None,
+            Some(effective),
+        ));
+        drop(close);
+        drop(_outgoing);
+        let packet = [
+            0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 10, 77, 0, 2, 192, 0, 2, 7, 0x9c, 0x40, 0,
+            53, 0, 8, 0, 0,
+        ];
+        host.write_packet(&packet).await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !changed.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let mut packet = packet;
+        packet[15] = 3;
+        packet[21] = 0x41;
+        host.write_packet(&packet).await?;
+        let received = tokio::time::timeout(Duration::from_secs(2), packets.recv())
+            .await?
+            .context("new lease did not forward")?;
+        assert!(changed.load(Ordering::SeqCst));
+        assert_eq!(parse_ip(&received)?.flow.src_port, 40001);
+        assert_eq!(
+            parse_ip(&received)?.flow.src,
+            "10.77.0.3".parse::<IpAddr>()?
+        );
+        task.abort();
+        let _ = task.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn denied_ip_retries_never_promote_direct() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Denied(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl Remote for Denied {
+            fn protocol(&self) -> &'static str {
+                "memory"
+            }
+            fn closed(&self) -> bool {
+                false
+            }
+            async fn ip(&self, _mtu: u32) -> Result<PacketTunnel> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                bail!("VPN denied lease_unavailable");
+            }
+            async fn udp(&self, _target: &str) -> Result<PacketTunnel> {
+                unreachable!()
+            }
+            async fn tcp(&self, _target: &str) -> Result<Stream> {
+                unreachable!()
+            }
+        }
+        let mut cfg = ping_config("10.77.0.1")?;
+        cfg.groups.insert(
+            "auto".into(),
+            crate::config::Group {
+                kind: "fallback".into(),
+                members: vec!["edge".into(), "direct".into()],
+                selected: String::new(),
+                interval_seconds: 30,
+                url: String::new(),
+            },
+        );
+        cfg.default_outbound = "auto".into();
+        let mut direct = cfg.tun.clone().unwrap();
+        direct.name = "direct0".into();
+        cfg.direct_device = Some(direct);
+        let engine = Engine::new(cfg)?;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        engine
+            .inject_remote("edge", Arc::new(Denied(attempts.clone())))
+            .await;
+        let (device, host) = memory_pair(8);
+        let (direct, physical) = memory_pair(8);
+        let (send, outgoing) = mpsc::channel(8);
+        let (close, receive) = mpsc::channel(8);
+        drop(close);
+        drop(outgoing);
+        let primary = PacketTunnel::new(
+            send,
+            receive,
+            Reply {
+                version: 1,
+                status: "ok".into(),
+                mtu: 1280,
+                addresses: vec!["10.77.0.2/32".into()],
+                ..Default::default()
+            },
+            "memory",
+            vec![],
+        );
+        let task = tokio::spawn(route(
+            engine.clone(),
+            device,
+            "edge".into(),
+            primary,
+            Some(direct),
+        ));
+        let packet = [
+            0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 10, 77, 0, 2, 192, 0, 2, 7, 0x9c, 0x40, 0,
+            53, 0, 8, 0, 0,
+        ];
+        for expected in 1..=2 {
+            host.write_packet(&packet).await?;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while attempts.load(Ordering::SeqCst) < expected {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+        }
+        assert_eq!(engine.candidates("auto"), ["edge", "direct"]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), physical.read_packet())
+                .await
+                .is_err()
+        );
+        task.abort();
+        let _ = task.await;
+        Ok(())
+    }
+
+    #[test]
     fn ping_peer_requires_one_unicast_ip() {
         for ip in [
             "0.0.0.0",
@@ -469,6 +986,10 @@ mod tests {
             send,
             addresses: vec!["fd00::2/128".into()],
             generation: 1,
+            lease_ipv4: None,
+            quic_connection: None,
+            _events: None,
+            _discovery: None,
         };
         let mut echo = [0; 48];
         echo[0] = 0x60;
@@ -608,6 +1129,30 @@ mod tests {
             panic!("L3 TCP packets must remain IP datagrams")
         }
     }
+    #[tokio::test]
+    async fn ending_a_native_ip_connection_cannot_close_proxy_streams() -> Result<()> {
+        let config = serde_json::from_value(serde_json::json!({
+            "outbounds": {"edge": {"address":"127.0.0.1:443", "server_name":"vpn.test", "token":"test", "ca_file":"."}},
+            "default_outbound":"edge"
+        }))?;
+        let engine = Engine::new(config)?;
+        engine
+            .inject_remote(
+                "edge",
+                Arc::new(Echo {
+                    addresses: vec!["10.77.0.2/32".into()],
+                    seen: Arc::default(),
+                }),
+            )
+            .await;
+        let ip = engine.ip("edge", 1280).await?;
+        // Selecting a proxy must open an independent connection. The invalid CA
+        // causes that attempt to fail before any network I/O.
+        assert!(engine.select("edge").await.is_err());
+        drop(ip);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn l3_policy_uses_multiple_outbounds_with_checksum_safe_source_mapping() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(5),async{

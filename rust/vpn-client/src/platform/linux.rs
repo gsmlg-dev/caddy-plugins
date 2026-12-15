@@ -7,7 +7,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use tokio::io::unix::AsyncFd;
 
@@ -127,7 +127,7 @@ pub async fn prepare(config: &mut Config) -> Result<RouteGuard> {
 }
 
 pub struct Device {
-    cleanup: RouteGuard,
+    cleanup: OnceLock<RouteGuard>,
     file: AsyncFd<File>,
     pub name: String,
 }
@@ -155,10 +155,10 @@ impl Device {
         }
         // SAFETY: this nonblocking descriptor is owned here until deregistration;
         // all operations only read/write it and cannot close or replace it.
-        let mut device = Self {
+        let device = Self {
             file: unsafe { AsyncFd::register(file) }?,
             name: config.name.clone(),
-            cleanup: RouteGuard::default(),
+            cleanup: OnceLock::new(),
         };
         if config.configure {
             command(&args(&[
@@ -199,21 +199,100 @@ impl Device {
                 }
             }
             if !config.dns.is_empty() {
-                let mut dns = args(&["resolvectl", "dns", &device.name]);
-                dns.extend(config.dns.clone());
-                command(&dns).await?;
-                device
-                    .cleanup
-                    .undo
-                    .push(args(&["resolvectl", "revert", &device.name]));
-                command(&args(&["resolvectl", "domain", &device.name, "~."])).await?;
+                device.apply_dns(&config.dns).await?;
             }
         }
         Ok(Arc::new(device))
     }
+
+    // Only local or explicitly advertised identity DNS reaches the device.
+    // Register cleanup when DNS first becomes active, even on reconnect.
+    async fn apply_dns(&self, servers: &[String]) -> Result<()> {
+        let revert = args(&["resolvectl", "revert", &self.name]);
+        if servers.is_empty() {
+            command(&revert).await?;
+            return Ok(());
+        }
+        let mut dns = args(&["resolvectl", "dns", &self.name]);
+        dns.extend_from_slice(servers);
+        command(&dns).await?;
+        self.cleanup
+            .get_or_init(|| RouteGuard { undo: vec![revert] });
+        command(&args(&["resolvectl", "domain", &self.name, "~."])).await?;
+        Ok(())
+    }
 }
 #[async_trait::async_trait]
 impl crate::tun::PacketDevice for Device {
+    async fn reconfigure(&self, previous: &Tun, next: &Tun) -> Result<()> {
+        if !previous.configure || !next.configure {
+            bail!("changing leased configuration requires tun.configure");
+        }
+        if previous.name != next.name {
+            bail!("cannot change the TUN name during a session");
+        }
+        // Removing the final address may implicitly delete its routes. Remove
+        // retired routes first and install new ones after the address swap.
+        let mut operations = Vec::new();
+        for (kind, action, from, exclude) in [
+            ("route", "del", &previous.routes, &next.routes),
+            ("address", "del", &previous.addresses, &next.addresses),
+            ("address", "add", &next.addresses, &previous.addresses),
+            ("route", "add", &next.routes, &previous.routes),
+        ] {
+            for value in from.iter().filter(|value| !exclude.contains(value)) {
+                let values = if kind == "route" {
+                    split_default(value)
+                } else {
+                    vec![value.clone()]
+                };
+                for value in values {
+                    let family = if value.contains(':') { "-6" } else { "-4" };
+                    let apply = args(&["ip", family, kind, action, &value, "dev", &self.name]);
+                    let mut undo = apply.clone();
+                    undo[3] = if action == "add" { "del" } else { "add" }.into();
+                    operations.push((apply, undo));
+                }
+            }
+        }
+        let mut resolver_changed = false;
+        let mut rollback: Vec<Vec<String>> = Vec::new();
+        let updated = async {
+            for (apply, undo) in operations {
+                command(&apply).await?;
+                rollback.push(undo);
+            }
+            // Linux can remove device routes when the last old IPv4 address is
+            // withdrawn, including routes whose configured prefixes did not change.
+            ensure_routes(next).await?;
+            if previous.dns != next.dns {
+                resolver_changed = true;
+                self.apply_dns(&next.dns).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = updated {
+            let mut failures = Vec::new();
+            if resolver_changed && let Err(error) = self.apply_dns(&previous.dns).await {
+                failures.push(error.to_string());
+            }
+            for undo in rollback.iter().rev() {
+                if let Err(error) = command(undo).await {
+                    failures.push(error.to_string());
+                }
+            }
+            if let Err(error) = ensure_routes(previous).await {
+                failures.push(error.to_string());
+            }
+            bail!(
+                "network configuration update failed: {error:#}; rollback errors: {}",
+                failures.join(", ")
+            );
+        }
+        Ok(())
+    }
+
     async fn read_packet(&self) -> Result<Bytes> {
         let mut packet = vec![0; 65535];
         loop {
@@ -247,6 +326,41 @@ impl crate::tun::PacketDevice for Device {
         }
     }
 }
+async fn ensure_routes(config: &Tun) -> Result<()> {
+    for raw in &config.routes {
+        for route in split_default(raw) {
+            let family = if route.contains(':') { "-6" } else { "-4" };
+            let existing: Vec<serde_json::Value> = serde_json::from_slice(
+                &command(&args(&[
+                    "ip",
+                    "-j",
+                    family,
+                    "route",
+                    "show",
+                    "exact",
+                    &route,
+                    "dev",
+                    &config.name,
+                ]))
+                .await?,
+            )?;
+            if existing.is_empty() {
+                command(&args(&[
+                    "ip",
+                    family,
+                    "route",
+                    "add",
+                    &route,
+                    "dev",
+                    &config.name,
+                ]))
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn split_default(route: &str) -> Vec<String> {
     match route {
         "0.0.0.0/0" => vec!["0.0.0.0/1".into(), "128.0.0.0/1".into()],

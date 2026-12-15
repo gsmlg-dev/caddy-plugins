@@ -1,6 +1,15 @@
 use super::*;
 use std::{collections::HashMap, net::SocketAddr, sync::Mutex, time::Duration};
 
+struct IPConnectionGuard(Option<quinn::Connection>);
+impl Drop for IPConnectionGuard {
+    fn drop(&mut self) {
+        if let Some(connection) = &self.0 {
+            connection.close(0u32.into(), b"IP association ended");
+        }
+    }
+}
+
 pub struct Native {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,
@@ -72,20 +81,34 @@ impl Native {
         mode: &str,
         target: &str,
         mtu: u32,
+        offer: Option<&str>,
     ) -> Result<(quinn::SendStream, quinn::RecvStream, Reply)> {
         let (mut send, mut receive) = self.connection.open_bi().await?;
         let mut open = Open::new(mode, self.token.clone());
         open.target = target.into();
         open.mtu = mtu;
+        if mode == "ip" {
+            open.capabilities.push("dhcp-options-v1".into());
+        }
+        if let Some(offer) = offer {
+            open.capabilities.push(offer.into());
+        }
         write_open(&mut send, &open).await?;
         let info = read_reply(&mut receive).await?;
         Ok((send, receive, info))
     }
-    async fn packet(&self, mode: &str, target: &str, mtu: u32) -> Result<PacketTunnel> {
+    async fn packet(
+        &self,
+        mode: &str,
+        target: &str,
+        mtu: u32,
+        offer: Option<&str>,
+    ) -> Result<PacketTunnel> {
         if mode == "ip" && self.connection.max_datagram_size().unwrap_or(0) < 1281 {
             bail!("QUIC DATAGRAM payload cannot carry the 1280 byte IP profile");
         }
-        let (send, mut receive, info) = self.open(mode, target, mtu).await?;
+        let (send, mut receive, info) = self.open(mode, target, mtu, offer).await?;
+        let discovery = discovery_selection(offer, &info)?;
         let context = info.context_id;
         let is_ip = mode == "ip";
         if (mode == "ip" && context != 0) || (mode == "udp" && context == 0) {
@@ -107,11 +130,31 @@ impl Native {
             map: self.associations.clone(),
             id: context,
         };
-        let conn = self.connection.clone();
-        let task = tokio::spawn(async move {
+        let (control_send, mut control_out) = mpsc::channel::<Bytes>(64);
+        let (control_in, control_receive) = mpsc::channel(64);
+        let (closed, mut close) = tokio::sync::oneshot::channel::<()>();
+        let ip_connection = if is_ip {
+            Some(self.connection.clone())
+        } else {
+            None
+        };
+        let reader = tokio::spawn(async move {
+            let _ip_connection = IPConnectionGuard(ip_connection);
             let _guard = guard;
+            let _closed = closed;
+            while let Ok((kind, payload)) = read_capsule(&mut receive).await {
+                if discovery
+                    && kind == crate::mdns::CAPSULE
+                    && crate::mdns::Frame::decode(&payload).is_ok()
+                {
+                    let _ = control_in.try_send(Bytes::from(payload));
+                }
+            }
+        });
+        let conn = self.connection.clone();
+        let reader_abort = reader.abort_handle();
+        let task = tokio::spawn(async move {
             let mut send = send;
-            let mut buf = [0; 1];
             loop {
                 tokio::select! {
                     data=outgoing.recv()=>match data {
@@ -122,12 +165,26 @@ impl Native {
                         },
                         None=>break,
                     },
-                    _=receive.read(&mut buf)=>break,
+                    Some(payload)=control_out.recv(),if discovery=>{
+                        let Ok(frame)=gsmlg_vpn_protocol::capsule(crate::mdns::CAPSULE,&payload) else{continue};
+                        if send.write_all(&frame).await.is_err(){break;}
+                    },
+                    _=&mut close=>break,
                 }
             }
+            reader_abort.abort();
             let _ = send.finish();
         });
-        Ok(PacketTunnel::new(tx, rx, info, "quic", vec![task]))
+        let mut tunnel = PacketTunnel::new(tx, rx, info, "quic", vec![task, reader]);
+        tunnel.remote_addr = self.connection.remote_address().to_string();
+        tunnel.quic_connection = Some(self.connection.clone());
+        if discovery {
+            tunnel.discovery = Some(DiscoveryChannel {
+                send: control_send,
+                receive: control_receive,
+            });
+        }
+        Ok(tunnel)
     }
 }
 
@@ -140,13 +197,16 @@ impl Remote for Native {
         self.connection.close_reason().is_some()
     }
     async fn ip(&self, mtu: u32) -> Result<PacketTunnel> {
-        self.packet("ip", "", mtu).await
+        self.packet("ip", "", mtu, None).await
+    }
+    async fn ip_with_discovery(&self, mtu: u32, offer: &str) -> Result<PacketTunnel> {
+        self.packet("ip", "", mtu, Some(offer)).await
     }
     async fn udp(&self, target: &str) -> Result<PacketTunnel> {
-        self.packet("udp", target, 0).await
+        self.packet("udp", target, 0, None).await
     }
     async fn tcp(&self, target: &str) -> Result<Stream> {
-        let (send, receive, _) = self.open("tcp", target, 0).await?;
+        let (send, receive, _) = self.open("tcp", target, 0, None).await?;
         Ok(Box::new(QuicStream { send, receive }))
     }
 }

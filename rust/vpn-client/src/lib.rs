@@ -5,3 +5,7 @@ pub mod inbound;
 pub mod platform;
 pub mod transport;
 pub mod tun;
+
+pub mod events;
+
+pub mod mdns;

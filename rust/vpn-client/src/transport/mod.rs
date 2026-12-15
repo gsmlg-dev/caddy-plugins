@@ -116,11 +116,18 @@ impl AsyncWrite for ManagedStream {
     }
 }
 
+pub struct DiscoveryChannel {
+    pub send: mpsc::Sender<Bytes>,
+    pub receive: mpsc::Receiver<Bytes>,
+}
 pub struct PacketTunnel {
     pub send: mpsc::Sender<Bytes>,
     pub receive: mpsc::Receiver<Bytes>,
     pub info: Reply,
     pub protocol: &'static str,
+    pub remote_addr: String,
+    pub discovery: Option<DiscoveryChannel>,
+    pub(crate) quic_connection: Option<quinn::Connection>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 impl PacketTunnel {
@@ -136,6 +143,9 @@ impl PacketTunnel {
             receive,
             info,
             protocol,
+            remote_addr: String::new(),
+            discovery: None,
+            quic_connection: None,
             tasks,
         }
     }
@@ -148,11 +158,30 @@ impl Drop for PacketTunnel {
     }
 }
 
+pub(crate) fn quic_disconnect_reason(reason: Option<&quinn::ConnectionError>) -> &'static str {
+    match reason {
+        Some(quinn::ConnectionError::TimedOut) => "timeout",
+        _ => "unknown",
+    }
+}
+
+pub(crate) fn quic_timeout_elapsed(
+    reason: Option<&quinn::ConnectionError>,
+    last_data: std::time::Instant,
+    observed: std::time::Instant,
+) -> Option<std::time::Duration> {
+    (quic_disconnect_reason(reason) == "timeout")
+        .then(|| observed.saturating_duration_since(last_data))
+}
+
 #[async_trait::async_trait]
 pub trait Remote: Send + Sync {
     fn protocol(&self) -> &'static str;
     fn closed(&self) -> bool;
     async fn ip(&self, mtu: u32) -> Result<PacketTunnel>;
+    async fn ip_with_discovery(&self, mtu: u32, _offer: &str) -> Result<PacketTunnel> {
+        self.ip(mtu).await
+    }
     async fn udp(&self, target: &str) -> Result<PacketTunnel>;
     async fn tcp(&self, target: &str) -> Result<Stream>;
 }
@@ -319,6 +348,30 @@ impl AsyncWrite for QuicStream {
 mod tests {
     use super::*;
     #[test]
+    fn timeout_disconnect_reason_requires_an_explicit_quic_timeout() {
+        assert_eq!(
+            quic_disconnect_reason(Some(&quinn::ConnectionError::TimedOut)),
+            "timeout"
+        );
+        assert_eq!(
+            quic_disconnect_reason(Some(&quinn::ConnectionError::LocallyClosed)),
+            "unknown"
+        );
+        assert_eq!(
+            quic_disconnect_reason(Some(&quinn::ConnectionError::Reset)),
+            "unknown"
+        );
+        assert_eq!(quic_disconnect_reason(None), "unknown");
+        let last_data = std::time::Instant::now();
+        let observed = last_data + std::time::Duration::from_secs(7);
+        assert_eq!(
+            quic_timeout_elapsed(Some(&quinn::ConnectionError::TimedOut), last_data, observed),
+            Some(std::time::Duration::from_secs(7))
+        );
+        assert_eq!(quic_timeout_elapsed(None, last_data, observed), None);
+    }
+
+    #[test]
     fn certificate_failure_is_terminal_but_network_failure_is_not() {
         let certificate = anyhow::Error::new(rustls::Error::InvalidCertificate(
             rustls::CertificateError::UnknownIssuer,
@@ -338,4 +391,43 @@ mod tests {
             "certificate validation failed".into()
         ))));
     }
+}
+
+/// Read a capsule without canceling a partially consumed frame.
+pub async fn read_capsule<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u64, Vec<u8>)> {
+    async fn varint<R: AsyncRead + Unpin>(reader: &mut R) -> Result<u64> {
+        let first = reader.read_u8().await?;
+        let width = 1usize << (first >> 6);
+        let mut value = u64::from(first & 0x3f);
+        for _ in 1..width {
+            value = (value << 8) | u64::from(reader.read_u8().await?);
+        }
+        Ok(value)
+    }
+    let kind = varint(reader).await?;
+    let length = varint(reader).await?;
+    if length > 65543 {
+        bail!("control capsule exceeds size limit");
+    }
+    let mut payload = vec![0; length as usize];
+    reader.read_exact(&mut payload).await?;
+    Ok((kind, payload))
+}
+
+pub fn discovery_selection(offer: Option<&str>, info: &Reply) -> Result<bool> {
+    let selected: Vec<_> = info
+        .capabilities
+        .iter()
+        .filter(|value| value.starts_with("mdns-v1/"))
+        .collect();
+    if selected.is_empty() {
+        return Ok(false);
+    }
+    let offer = offer.context("peer selected mDNS without an offer")?;
+    let offered = crate::mdns::Selection::parse(offer)?;
+    if selected.len() != 1 {
+        bail!("peer selected duplicate mDNS capabilities");
+    }
+    offered.validate_selection(selected[0])?;
+    Ok(true)
 }

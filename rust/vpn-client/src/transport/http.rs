@@ -94,8 +94,16 @@ impl H3 {
             tasks: std::mem::take(&mut pending.0),
         })
     }
-    async fn request(&self, mode: &str, target: &str) -> Result<(H3Stream, ::http::Response<()>)> {
+    async fn request(
+        &self,
+        mode: &str,
+        target: &str,
+        offer: Option<&str>,
+    ) -> Result<(H3Stream, ::http::Response<()>)> {
         let mut request = request(&self.config, mode, target)?;
+        if let Some(offer) = offer {
+            request.headers_mut().insert("x-vpn-mdns", offer.parse()?);
+        }
         if mode != "tcp" {
             request.extensions_mut().insert(if mode == "ip" {
                 h3::ext::Protocol::CONNECT_IP
@@ -108,12 +116,16 @@ impl H3 {
         let response = stream.recv_response().await?;
         Ok((stream, response))
     }
-    async fn packet(&self, mode: &str, target: &str) -> Result<PacketTunnel> {
+    async fn packet(&self, mode: &str, target: &str, offer: Option<&str>) -> Result<PacketTunnel> {
         if mode == "ip" && self.connection.max_datagram_size().unwrap_or(0) < 1289 {
             bail!("QUIC DATAGRAM payload cannot carry the 1280 byte IP profile");
         }
-        let (stream, response) = self.request(mode, target).await?;
+        let (stream, response) = self.request(mode, target, offer).await?;
         let info = packet_reply(&response)?;
+        let discovery = discovery_selection(offer, &info)?;
+        let (control_send, mut control_out) = mpsc::channel::<Bytes>(64);
+        let (control_in, control_receive) = mpsc::channel::<Bytes>(64);
+        let control_in = if discovery { Some(control_in) } else { None };
         let id = stream.id().into_inner();
         let (incoming, rx) = mpsc::channel(256);
         let (tx, mut outgoing) = mpsc::channel::<Bytes>(256);
@@ -140,7 +152,13 @@ impl H3 {
                 .await?
                 .context("CONNECT-IP closed before address/route capsules")?;
             control.extend_from_slice(&data.copy_to_bytes(data.remaining()));
-            drain_capsules(&mut control, &incoming, false, &mut state)?;
+            drain_capsules_discovery(
+                &mut control,
+                &incoming,
+                false,
+                &mut state,
+                control_in.as_ref(),
+            )?;
         }
         if is_ip {
             send.send_data(Bytes::from(address_request()?)).await?;
@@ -154,15 +172,28 @@ impl H3 {
                         let mut packet=Vec::with_capacity(data.len()+9);if gsmlg_vpn_protocol::encode_varint(id/4,&mut packet).is_err(){break;}packet.push(0);packet.extend_from_slice(&data);
                         if let Err(error)=conn.send_datagram(Bytes::from(packet)){tracing::debug!(%error,"H3 DATAGRAM send failed");if is_ip||matches!(error,quinn::SendDatagramError::ConnectionLost(_)){break;}}
                     },None=>break},
+                    Some(payload)=control_out.recv(),if discovery=>{
+                        let Ok(frame)=gsmlg_vpn_protocol::capsule(crate::mdns::CAPSULE,&payload) else{continue};
+                        if send.send_data(Bytes::from(frame)).await.is_err(){break;}
+                    },
                     chunk=receive.recv_data()=>match chunk{
-                        Ok(Some(mut bytes))=>{control.extend_from_slice(&bytes.copy_to_bytes(bytes.remaining()));if drain_capsules(&mut control,&incoming,false,&mut state).is_err(){break;}},
+                        Ok(Some(mut bytes))=>{control.extend_from_slice(&bytes.copy_to_bytes(bytes.remaining()));if drain_capsules_discovery(&mut control,&incoming,false,&mut state,control_in.as_ref()).is_err(){break;}},
                         _=>break,
                     }
                 }
             }
             let _ = send.finish().await;
         });
-        Ok(PacketTunnel::new(tx, rx, info, "h3", vec![task]))
+        let mut tunnel = PacketTunnel::new(tx, rx, info, "h3", vec![task]);
+        tunnel.remote_addr = self.connection.remote_address().to_string();
+        tunnel.quic_connection = Some(self.connection.clone());
+        if discovery {
+            tunnel.discovery = Some(DiscoveryChannel {
+                send: control_send,
+                receive: control_receive,
+            });
+        }
+        Ok(tunnel)
     }
 }
 
@@ -175,13 +206,16 @@ impl Remote for H3 {
         self.connection.close_reason().is_some() || self.requests.is_closing()
     }
     async fn ip(&self, _mtu: u32) -> Result<PacketTunnel> {
-        self.packet("ip", "").await
+        self.packet("ip", "", None).await
+    }
+    async fn ip_with_discovery(&self, _mtu: u32, offer: &str) -> Result<PacketTunnel> {
+        self.packet("ip", "", Some(offer)).await
     }
     async fn udp(&self, target: &str) -> Result<PacketTunnel> {
-        self.packet("udp", target).await
+        self.packet("udp", target, None).await
     }
     async fn tcp(&self, target: &str) -> Result<Stream> {
-        let (stream, response) = self.request("tcp", target).await?;
+        let (stream, response) = self.request("tcp", target, None).await?;
         let mut body = TcpResponse::new(&response)?;
         let (mut send, mut receive) = stream.split();
         let (local, bridge) = tokio::io::duplex(65536);
@@ -226,18 +260,22 @@ pub struct H2 {
     config: Outbound,
     closed: Arc<AtomicBool>,
     driver: tokio::task::JoinHandle<()>,
+    peer_addr: String,
 }
 impl H2 {
     pub async fn connect(config: &Outbound) -> Result<Self> {
         let socket = TcpStream::connect(&config.address).await?;
         socket.set_nodelay(true)?;
+        let peer_addr = socket.peer_addr()?.to_string();
         let tls = tokio_rustls::TlsConnector::from(Arc::new(tls(config, b"h2")?));
         let name = rustls::pki_types::ServerName::try_from(config.server_name.clone())?;
         let socket = tls.connect(name, socket).await?;
         if socket.get_ref().1.alpn_protocol() != Some(b"h2") {
             bail!("server did not negotiate h2");
         }
-        Self::handshake(config, socket).await
+        let mut connection = Self::handshake(config, socket).await?;
+        connection.peer_addr = peer_addr;
+        Ok(connection)
     }
     async fn handshake(
         config: &Outbound,
@@ -275,14 +313,19 @@ impl H2 {
             config: config.clone(),
             closed,
             driver: pending.0.pop().unwrap(),
+            peer_addr: String::new(),
         })
     }
     async fn request(
         &self,
         mode: &str,
         target: &str,
+        offer: Option<&str>,
     ) -> Result<(h2::SendStream<Bytes>, ::http::Response<h2::RecvStream>)> {
         let mut request = request(&self.config, mode, target)?;
+        if let Some(offer) = offer {
+            request.headers_mut().insert("x-vpn-mdns", offer.parse()?);
+        }
         if mode != "tcp" {
             if !self.requests.is_extended_connect_protocol_enabled() {
                 bail!("H2 peer does not support Extended CONNECT for {mode}");
@@ -299,9 +342,13 @@ impl H2 {
         let (response, send) = sender.send_request(request, false)?;
         Ok((send, response.await?))
     }
-    async fn packet(&self, mode: &str, target: &str) -> Result<PacketTunnel> {
-        let (mut send, response) = self.request(mode, target).await?;
+    async fn packet(&self, mode: &str, target: &str, offer: Option<&str>) -> Result<PacketTunnel> {
+        let (mut send, response) = self.request(mode, target, offer).await?;
         let info = packet_reply(&response)?;
+        let discovery = discovery_selection(offer, &info)?;
+        let (control_send, mut control_out) = mpsc::channel::<Bytes>(64);
+        let (control_in, control_receive) = mpsc::channel::<Bytes>(64);
+        let control_in = if discovery { Some(control_in) } else { None };
         let mut receive = response.into_body();
         let is_ip = mode == "ip";
         let (incoming, rx) = mpsc::channel(256);
@@ -319,24 +366,31 @@ impl H2 {
                 .context("CONNECT-IP closed before address/route capsules")??;
             let len = data.len();
             control.extend_from_slice(&data);
-            drain_capsules(&mut control, &incoming, true, &mut state)?;
+            drain_capsules_discovery(
+                &mut control,
+                &incoming,
+                true,
+                &mut state,
+                control_in.as_ref(),
+            )?;
             receive.flow_control().release_capacity(len)?;
         }
         if is_ip {
             send_h2(&mut send, Bytes::from(address_request()?)).await?;
         }
         let writer = tokio::spawn(async move {
-            while let Some(data) = outgoing.recv().await {
-                if is_ip && data.len() > 1280 {
-                    break;
-                }
-                let payload = match gsmlg_vpn_protocol::datagram(0, &data) {
-                    Ok(v) => v,
-                    Err(_) => break,
-                };
-                let encoded = match gsmlg_vpn_protocol::capsule(0, &payload) {
-                    Ok(v) => v,
-                    Err(_) => break,
+            loop {
+                let encoded = tokio::select! {
+                    data=outgoing.recv()=>match data {
+                        Some(data)=>{
+                            if is_ip && data.len()>1280 {break;}
+                            let Ok(payload)=gsmlg_vpn_protocol::datagram(0,&data) else{break};
+                            let Ok(encoded)=gsmlg_vpn_protocol::capsule(0,&payload) else{break};encoded
+                        },None=>break,
+                    },
+                    Some(payload)=control_out.recv(),if discovery=>{
+                        let Ok(encoded)=gsmlg_vpn_protocol::capsule(crate::mdns::CAPSULE,&payload) else{continue};encoded
+                    }
                 };
                 if send_h2(&mut send, Bytes::from(encoded)).await.is_err() {
                     break;
@@ -348,7 +402,15 @@ impl H2 {
             while let Some(Ok(data)) = receive.data().await {
                 let len = data.len();
                 control.extend_from_slice(&data);
-                if drain_capsules(&mut control, &incoming, true, &mut state).is_err() {
+                if drain_capsules_discovery(
+                    &mut control,
+                    &incoming,
+                    true,
+                    &mut state,
+                    control_in.as_ref(),
+                )
+                .is_err()
+                {
                     break;
                 }
                 if receive.flow_control().release_capacity(len).is_err() {
@@ -356,7 +418,15 @@ impl H2 {
                 }
             }
         });
-        Ok(PacketTunnel::new(tx, rx, info, "h2", vec![writer, reader]))
+        let mut tunnel = PacketTunnel::new(tx, rx, info, "h2", vec![writer, reader]);
+        tunnel.remote_addr = self.peer_addr.clone();
+        if discovery {
+            tunnel.discovery = Some(DiscoveryChannel {
+                send: control_send,
+                receive: control_receive,
+            });
+        }
+        Ok(tunnel)
     }
 }
 #[async_trait::async_trait]
@@ -368,13 +438,16 @@ impl Remote for H2 {
         self.closed.load(Ordering::Relaxed)
     }
     async fn ip(&self, _mtu: u32) -> Result<PacketTunnel> {
-        self.packet("ip", "").await
+        self.packet("ip", "", None).await
+    }
+    async fn ip_with_discovery(&self, _mtu: u32, offer: &str) -> Result<PacketTunnel> {
+        self.packet("ip", "", Some(offer)).await
     }
     async fn udp(&self, target: &str) -> Result<PacketTunnel> {
-        self.packet("udp", target).await
+        self.packet("udp", target, None).await
     }
     async fn tcp(&self, target: &str) -> Result<Stream> {
-        let (mut send, response) = self.request("tcp", target).await?;
+        let (mut send, response) = self.request("tcp", target, None).await?;
         let mut body = TcpResponse::new(&response)?;
         let mut receive = response.into_body();
         let (local, bridge) = tokio::io::duplex(65536);
@@ -461,6 +534,9 @@ fn request(config: &Outbound, mode: &str, target: &str) -> Result<::http::Reques
             .header("x-vpn-tcp-framing", "length16");
     } else {
         builder = builder.header("capsule-protocol", "?1");
+        if mode == "ip" {
+            builder = builder.header("x-vpn-dhcp-options", "1");
+        }
     }
     Ok(builder.body(())?)
 }
@@ -530,6 +606,13 @@ impl TcpResponse {
 
 fn packet_reply<B>(response: &::http::Response<B>) -> Result<Reply> {
     if !response.status().is_success() {
+        if response
+            .headers()
+            .get("x-vpn-error")
+            .is_some_and(|code| code == "lease_unavailable")
+        {
+            bail!("VPN rejected CONNECT (lease_unavailable)");
+        }
         bail!("VPN rejected CONNECT: HTTP {}", response.status());
     }
     if response
@@ -557,11 +640,21 @@ fn packet_reply<B>(response: &::http::Response<B>) -> Result<Reply> {
     Ok(reply)
 }
 
+#[cfg(test)]
 fn drain_capsules(
     buffer: &mut BytesMut,
     incoming: &mpsc::Sender<Bytes>,
     allow_datagrams: bool,
     state: &mut Option<IPConfiguration>,
+) -> Result<()> {
+    drain_capsules_discovery(buffer, incoming, allow_datagrams, state, None)
+}
+fn drain_capsules_discovery(
+    buffer: &mut BytesMut,
+    incoming: &mpsc::Sender<Bytes>,
+    allow_datagrams: bool,
+    state: &mut Option<IPConfiguration>,
+    discovery: Option<&mpsc::Sender<Bytes>>,
 ) -> Result<()> {
     if buffer.len() > gsmlg_vpn_protocol::MAX_CAPSULE + 16 {
         bail!("capsule receive buffer exceeded");
@@ -577,6 +670,12 @@ fn drain_capsules(
                     if context == 0 {
                         let _ = incoming.try_send(Bytes::copy_from_slice(packet));
                     }
+                }
+                if kind == crate::mdns::CAPSULE
+                    && let Some(discovery) = discovery
+                    && crate::mdns::Frame::decode(payload).is_ok()
+                {
+                    let _ = discovery.try_send(Bytes::copy_from_slice(payload));
                 }
                 if let Some(state) = state {
                     state.capsule(kind, payload)?;
@@ -666,6 +765,18 @@ fn address_request() -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_failure_preserves_the_protocol_error() {
+        let response = ::http::Response::builder()
+            .status(403)
+            .header("x-vpn-error", "lease_unavailable")
+            .body(())
+            .unwrap();
+        let err = packet_reply(&response).unwrap_err();
+        assert!(err.to_string().contains("lease_unavailable"));
+    }
+
     #[tokio::test]
     async fn tcp_response_decodes_split_frames_and_rejects_invalid_fin() {
         let response = ::http::Response::builder()
@@ -717,7 +828,11 @@ mod tests {
             let remote = H2::handshake(&config, client).await.unwrap();
             let _tcp = remote.tcp("example.test:443").await.unwrap();
             for mode in ["ip", "udp"] {
-                let error = remote.request(mode, "example.test:53").await.err().unwrap();
+                let error = remote
+                    .request(mode, "example.test:53", None)
+                    .await
+                    .err()
+                    .unwrap();
                 assert!(error.to_string().contains("Extended CONNECT"));
             }
         })

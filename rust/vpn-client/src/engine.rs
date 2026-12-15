@@ -142,10 +142,19 @@ impl DnsEntry {
     }
 }
 
+// Native IP owns datagram context zero for the life of its connection.
+// Retiring that connection must leave unrelated proxy streams intact.
+#[derive(Default)]
+struct Connections {
+    proxy: Mutex<Option<Arc<dyn Remote>>>,
+    ip: Mutex<Option<Arc<dyn Remote>>>,
+}
+
 pub struct Engine {
     pub config: Config,
+    pub events: crate::events::Dispatcher,
     pub policy: Policy,
-    remotes: BTreeMap<String, Mutex<Option<Arc<dyn Remote>>>>,
+    remotes: BTreeMap<String, Connections>,
     pub health: RwLock<BTreeMap<String, Health>>,
     pub dns_cache: RwLock<BTreeMap<IpAddr, DnsEntry>>,
 }
@@ -153,7 +162,7 @@ pub struct Engine {
 impl Engine {
     #[cfg(test)]
     pub(crate) async fn inject_remote(&self, name: &str, remote: Arc<dyn Remote>) {
-        *self.remotes.get(name).unwrap().lock().await = Some(remote);
+        *self.remotes.get(name).unwrap().ip.lock().await = Some(remote);
     }
     pub fn new(config: Config) -> Result<Arc<Self>> {
         config.validate()?;
@@ -161,10 +170,11 @@ impl Engine {
         let remotes = config
             .outbounds
             .keys()
-            .map(|n| (n.clone(), Mutex::new(None)))
+            .map(|n| (n.clone(), Connections::default()))
             .collect();
         Ok(Arc::new(Self {
             config,
+            events: crate::events::Dispatcher::default(),
             policy,
             remotes,
             health: RwLock::new(BTreeMap::new()),
@@ -189,12 +199,16 @@ impl Engine {
         Ok(meta)
     }
     pub async fn named(&self, name: &str) -> Result<Arc<dyn Remote>> {
+        self.named_for(name, false).await
+    }
+    async fn named_for(&self, name: &str, ip: bool) -> Result<Arc<dyn Remote>> {
         let cfg = self
             .config
             .outbounds
             .get(name)
             .context("target is not a VPN outbound")?;
-        let mut remote = self.remotes.get(name).unwrap().lock().await;
+        let slots = &self.remotes[name];
+        let mut remote = if ip { &slots.ip } else { &slots.proxy }.lock().await;
         if let Some(remote) = remote.as_ref()
             && !remote.closed()
         {
@@ -264,6 +278,12 @@ impl Engine {
         }
     }
     pub async fn select(&self, name: &str) -> Result<(String, Option<Arc<dyn Remote>>)> {
+        self.select_for(name, false).await
+    }
+    pub(crate) async fn select_ip(&self, name: &str) -> Result<(String, Option<Arc<dyn Remote>>)> {
+        self.select_for(name, true).await
+    }
+    async fn select_for(&self, name: &str, ip: bool) -> Result<(String, Option<Arc<dyn Remote>>)> {
         let mut errors = vec![];
         for candidate in self.candidates(name) {
             if candidate == "reject" {
@@ -272,7 +292,7 @@ impl Engine {
             if candidate == "direct" {
                 return Ok((candidate, None));
             }
-            match self.named(&candidate).await {
+            match self.named_for(&candidate, ip).await {
                 Ok(remote) => return Ok((candidate, Some(remote))),
                 Err(error) => {
                     if transport::terminal(&error) {
@@ -354,22 +374,13 @@ impl Engine {
         ))
     }
     pub async fn ip(&self, outbound: &str, mtu: u32) -> Result<PacketTunnel> {
-        let (_, remote) = self.select(outbound).await?;
+        let (_, remote) = self.select_ip(outbound).await?;
         let remote = remote.context(
             "TUN packet mode requires a VPN outbound; direct/reject are handled by system routes",
         )?;
         tokio::time::timeout(Duration::from_secs(15), remote.ip(mtu))
             .await
             .context("VPN IP open timeout")?
-    }
-    pub(crate) fn mark_unhealthy(&self, name: &str) {
-        let mut health = self.health.write().unwrap();
-        let entry = health.entry(name.to_owned()).or_insert(Health {
-            healthy: false,
-            latency_ms: 0,
-            protocol: String::new(),
-        });
-        entry.healthy = false;
     }
     pub fn remember_dns(&self, address: IpAddr, domain: String, ttl: u32) {
         let now = Instant::now();
@@ -435,6 +446,9 @@ impl Engine {
                 allow_ping_from: None,
                 protocols: vec![],
                 dial_timeout_ms: 15000,
+                on_connect: String::new(),
+                on_disconnect: String::new(),
+                mdns: None,
             };
             let tls =
                 tokio_rustls::TlsConnector::from(Arc::new(transport::tls(&cfg, b"http/1.1")?));
