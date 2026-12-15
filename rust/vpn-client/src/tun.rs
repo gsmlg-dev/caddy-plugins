@@ -190,10 +190,16 @@ pub async fn route(
             },
             packet=receive.recv()=>match packet{
                 Some(Incoming::Packet(name,id,packet))=>{
-                    if sessions.get(&name).is_none_or(|s|s.generation!=id)||packet.len()>1280{continue;}
+                    let Some((outbound,session))=sessions.get_key_value(&name).filter(|(_,s)|s.generation==id)else{continue};
+                    if packet.len()>1280{continue;}
                     let Ok(parsed)=parse_ip(&packet)else{continue};if parsed.fragmented{continue;}
                     let key=match gsmlg_vpn_protocol::icmp_quoted_packet(&packet){Ok(Some(quoted))=>Flow{src:quoted.flow.dst,dst:quoted.flow.src,src_port:quoted.flow.dst_port,dst_port:quoted.flow.src_port,protocol:quoted.flow.protocol},Ok(None)=>parsed.flow.clone(),Err(_)=>continue};
-                    let Some(original)=reverse.get(&(name,key))else{continue};
+                    let Some(original)=reverse.get(&(name,key))else{
+                        if allow_peer_ping(&engine.config, outbound, session, &parsed, &packet){
+                            device.write_packet(&packet).await?;
+                        }
+                        continue;
+                    };
                     let Some(binding)=flows.get_mut(original)else{continue};binding.last=Instant::now();
                     let Ok(packet)=rewrite_addresses(&packet,None,Some(original.src))else{continue};
                     let Ok(restored)=parse_ip(&packet)else{continue};
@@ -208,6 +214,44 @@ pub async fn route(
             _=tasks.join_next(),if !tasks.is_empty()=>{},
         }
     }
+}
+fn allow_peer_ping(
+    config: &crate::config::Config,
+    outbound: &str,
+    session: &Session,
+    parsed: &gsmlg_vpn_protocol::Packet,
+    packet: &[u8],
+) -> bool {
+    if config
+        .outbounds
+        .get(outbound)
+        .and_then(|o| o.allow_ping_from)
+        != Some(parsed.flow.src)
+        || session.send.is_closed()
+        || parsed.fragmented
+    {
+        return false;
+    }
+    let dst = parsed.flow.dst;
+    let (echo, bits) = match (dst, parsed.header_len, parsed.flow.protocol) {
+        (IpAddr::V4(_), 20, 1) => (8, 32),
+        (IpAddr::V6(_), 40, 58) => (128, 128),
+        _ => return false,
+    };
+    let payload = &packet[parsed.header_len..];
+    // A local subnet or a delegated prefix alone must never authorize a host.
+    payload.len() >= 8
+        && payload[..2] == [echo, 0]
+        && config.tun.as_ref().is_some_and(|tun| {
+            tun.addresses.iter().any(|addr| {
+                addr.parse::<ipnet::IpNet>()
+                    .is_ok_and(|net| net.addr() == dst)
+            })
+        })
+        && session.addresses.iter().any(|addr| {
+            addr.parse::<ipnet::IpNet>()
+                .is_ok_and(|net| net.addr() == dst && net.prefix_len() == bits)
+        })
 }
 fn dns_message(
     packet: &[u8],
@@ -354,6 +398,126 @@ fn device_tunnel(device: Arc<dyn PacketDevice>, mtu: u32, addresses: Vec<String>
 mod tests {
     use super::*;
     use crate::transport::{Remote, Stream, TaskGuard};
+
+    fn ping_config(peer: &str) -> Result<crate::config::Config> {
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "outbounds":{"edge":{"address":"127.0.0.1:443","server_name":"vpn.test","token":"test","allow_ping_from":peer}},
+            "default_outbound":"edge",
+            "tun":{"name":"vpn0","addresses":["10.77.0.2/24","fd00::2/64"]}
+        }))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    #[test]
+    fn ping_peer_requires_one_unicast_ip() {
+        for ip in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "169.254.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "ff02::1",
+            "fe80::1",
+            "::ffff:10.77.0.1",
+            "fd00::1%eth0",
+            "10.77.0.0/24",
+        ] {
+            assert!(ping_config(ip).is_err(), "accepted {ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_tunnel_only_delivers_peer_echo_requests() -> Result<()> {
+        let engine = Engine::new(ping_config("10.77.0.1")?)?;
+        let (device, host) = memory_pair(8);
+        let (remote, peer) = memory_pair(16);
+        let tunnel = device_tunnel(remote, 1280, vec!["10.77.0.2/32".into()]);
+        let _guard = TaskGuard(vec![tokio::spawn(async move {
+            route(engine, device, "edge".into(), tunnel, None)
+                .await
+                .unwrap();
+        })]);
+        let echo = [
+            0x45, 0, 0, 28, 0, 0, 0, 0, 64, 1, 0, 0, 10, 77, 0, 1, 10, 77, 0, 2, 8, 0, 0, 0, 0, 0,
+            0, 0,
+        ];
+        // The following valid request also acts as a FIFO barrier for dropped packets.
+        for (index, value) in [(15, 3), (19, 3), (20, 0), (21, 1), (9, 17), (6, 0x20)] {
+            let mut invalid = echo;
+            invalid[index] = value;
+            peer.write_packet(&invalid).await?;
+        }
+        let mut options = echo.to_vec();
+        options[0] = 0x46;
+        options[3] = 32;
+        options.splice(20..20, [0; 4]);
+        peer.write_packet(&options).await?;
+        peer.write_packet(&echo).await?;
+        let received = tokio::time::timeout(Duration::from_secs(2), host.read_packet()).await??;
+        assert_eq!(&received[..], &echo);
+        Ok(())
+    }
+
+    #[test]
+    fn peer_ping_requires_exact_local_address_and_active_host_assignment() -> Result<()> {
+        let mut cfg = ping_config("fd00::1")?;
+        let (send, receive) = mpsc::channel(1);
+        let mut session = Session {
+            send,
+            addresses: vec!["fd00::2/128".into()],
+            generation: 1,
+        };
+        let mut echo = [0; 48];
+        echo[0] = 0x60;
+        echo[5..8].copy_from_slice(&[8, 58, 64]);
+        echo[8] = 0xfd;
+        echo[23] = 1;
+        echo[24] = 0xfd;
+        echo[39] = 2;
+        echo[40] = 128;
+        let parsed = parse_ip(&echo)?;
+        let allowed = |cfg: &crate::config::Config, session: &Session| {
+            allow_peer_ping(cfg, "edge", session, &parsed, &echo)
+        };
+        assert!(allowed(&cfg, &session));
+        assert!(!allow_peer_ping(&cfg, "other", &session, &parsed, &echo));
+        assert!(!allow_peer_ping(
+            &cfg,
+            "edge",
+            &session,
+            &parsed,
+            &echo[..47]
+        ));
+        let mut extended = echo.to_vec();
+        extended[5..7].copy_from_slice(&[16, 60]);
+        extended.splice(40..40, [58, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(!allow_peer_ping(
+            &cfg,
+            "edge",
+            &session,
+            &parse_ip(&extended)?,
+            &extended
+        ));
+        for assignment in ["fd00::3/128", "fd00::2/64", "fd00::/64"] {
+            session.addresses[0] = assignment.into();
+            assert!(!allowed(&cfg, &session));
+        }
+        session.addresses[0] = "fd00::2/128".into();
+        cfg.tun.as_mut().unwrap().addresses = vec!["fd00::3/64".into()];
+        assert!(!allowed(&cfg, &session));
+        cfg.tun = None;
+        assert!(!allowed(&cfg, &session));
+        cfg = ping_config("fd00::1")?;
+        cfg.outbounds.get_mut("edge").unwrap().allow_ping_from = None;
+        assert!(!allowed(&cfg, &session));
+        drop(receive);
+        assert!(!allowed(&ping_config("fd00::1")?, &session));
+        Ok(())
+    }
+
     #[test]
     fn dns_cache_requires_matching_id_question_original_flow_and_lifetime() {
         use hickory_proto::{

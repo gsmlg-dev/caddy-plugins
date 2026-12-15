@@ -267,12 +267,18 @@ func (c *Client) readTunnel(name string, s PacketSession) {
 		}
 		c.tunMu.Lock()
 		b := c.reverse[reverseKey{name, key}]
+		active := c.sessions[name] == s
 		c.tunMu.Unlock()
-		if b == nil || b.session != s {
+		if !active || (b != nil && b.session != s) {
 			c.dropped.Add(1)
 			continue
 		}
-		if p.DstIP != b.key.src {
+		if b == nil {
+			if !c.allowPeerPing(name, s, p) {
+				c.dropped.Add(1)
+				continue
+			}
+		} else if p.DstIP != b.key.src {
 			packet, err = protocol.UpdateIPAddresses(packet, netip.Addr{}, b.key.src)
 			if err != nil {
 				c.dropped.Add(1)
@@ -289,6 +295,33 @@ func (c *Client) readTunnel(name string, s PacketSession) {
 		c.packetsIn.Add(1)
 	}
 }
+
+// A peer may initiate echo requests only to an address both configured on
+// this TUN and assigned to this session. Never accept the whole local prefix.
+func (c *Client) allowPeerPing(name string, s PacketSession, p protocol.IPPacket) bool {
+	peer := c.cfg.Outbounds[name].AllowPingFrom
+	if !peer.IsValid() || p.SrcIP != peer || p.Fragmented || len(p.Payload) < 8 || p.Payload[1] != 0 {
+		return false
+	}
+	v4 := p.Version == 4 && p.HeaderLength == 20 && p.Protocol == 1 && p.Payload[0] == 8
+	v6 := p.Version == 6 && p.HeaderLength == 40 && p.Protocol == 58 && p.Payload[0] == 128
+	if (!v4 && !v6) || c.cfg.TUN == nil {
+		return false
+	}
+	for _, raw := range c.cfg.TUN.Addresses {
+		local, err := netip.ParsePrefix(raw)
+		if err != nil || local.Addr() != p.DstIP {
+			continue
+		}
+		for _, assigned := range s.Info().Addresses {
+			if ip, err := netip.ParsePrefix(assigned); err == nil && ip.IsSingleIP() && ip.Addr() == p.DstIP {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func assignedSource(addresses []string, original netip.Addr) (netip.Addr, error) {
 	var candidate netip.Addr
 	for _, raw := range addresses {

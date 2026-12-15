@@ -3,7 +3,7 @@ use gsmlg_vpn_rules::{Policy, Rule, normalize_outbound};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
     time::Duration,
 };
@@ -19,6 +19,8 @@ pub struct Outbound {
     pub token_env: String,
     #[serde(default)]
     pub ca_file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_ping_from: Option<IpAddr>,
     #[serde(default = "protocols")]
     pub protocols: Vec<String>,
     #[serde(default = "dial_timeout")]
@@ -154,6 +156,19 @@ impl Config {
             }
             if o.dial_timeout_ms == 0 || o.dial_timeout_ms > 120_000 {
                 bail!("invalid dial_timeout_ms in outbound {name}");
+            }
+            if let Some(ip) = o.allow_ping_from
+                && (ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_multicast()
+                    || match ip {
+                        IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
+                        IpAddr::V6(v6) => {
+                            v6.is_unicast_link_local() || v6.to_ipv4_mapped().is_some()
+                        }
+                    })
+            {
+                bail!("outbound {name}: allow_ping_from requires a unicast peer address");
             }
             if o.protocols.is_empty()
                 || o.protocols

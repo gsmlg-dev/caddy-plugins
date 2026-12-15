@@ -48,6 +48,7 @@ assigned addresses, routes and DNS settings from the server. The examples use
 | `server_name` | Certificate name, SNI, and HTTP authority; required even when dialing a numeric IP |
 | `token_env` / `token` | Exactly one credential source; environment variables are preferable |
 | `ca_file` | Optional additional PEM CA roots; public roots remain enabled; certificate validation cannot be disabled |
+| `allow_ping_from` | Optional single peer IP on an outbound. Permits that peer to initiate ICMP echo requests to an explicitly configured local TUN address assigned by the same session. |
 | `protocols` | Defaults to `quic`, `h3`, `h2` in that order |
 | `dial_timeout_ms` | Handshake timeout per attempted transport; default 3000 |
 | `groups` | Flat `select`, `fallback`, and `url-test` groups of named endpoints or `direct` |
@@ -153,6 +154,19 @@ Built-in system TUN setup currently targets Linux, with `/dev/net/tun`,
 `CAP_NET_RAW`. Configured per-interface DNS uses `resolvectl` and needs a host
 running systemd-resolved. Omit interface DNS configuration or use operator-managed
 setup on systems with a different resolver manager.
+
+For a point-to-point link, set the server's device address to `10.100.24.1/24`,
+its identity's assigned address to `10.100.24.17/32`, and the client's
+`tun.addresses` to `["10.100.24.17/24"]`. Linux installs the connected route
+on both interfaces. Give the identity access to `10.100.24.1/32` without a
+port restriction if the client should be able to ping the gateway.
+
+By default the client drops incoming packets without a matching outbound flow.
+To let the gateway initiate a ping, set `"allow_ping_from": "10.100.24.1"`
+on that outbound. The exception covers only unfragmented ICMP echo requests
+without IP options or extension headers. Both the local address and the
+session assignment must name the exact destination. This grants no access to
+other hosts on the subnet or to TCP or UDP listeners.
 
 Before installing configured TUN routes, clients resolve/pin VPN endpoints and
 preserve host routes to their physical gateway. Default VPN routes are split

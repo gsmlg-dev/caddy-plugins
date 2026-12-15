@@ -28,13 +28,14 @@ import (
 // Remote is one authenticated VPN endpoint. Address controls dialing;
 // ServerName controls both certificate verification and virtual-host routing.
 type Remote struct {
-	Address       string   `json:"address"`
-	ServerName    string   `json:"server_name"`
-	Token         string   `json:"token,omitempty"`
-	TokenEnv      string   `json:"token_env,omitempty"`
-	CAFile        string   `json:"ca_file,omitempty"`
-	Protocols     []string `json:"protocols,omitempty"`
-	DialTimeoutMS int      `json:"dial_timeout_ms,omitempty"`
+	Address       string     `json:"address"`
+	ServerName    string     `json:"server_name"`
+	Token         string     `json:"token,omitempty"`
+	TokenEnv      string     `json:"token_env,omitempty"`
+	CAFile        string     `json:"ca_file,omitempty"`
+	AllowPingFrom netip.Addr `json:"allow_ping_from,omitzero"`
+	Protocols     []string   `json:"protocols,omitempty"`
+	DialTimeoutMS int        `json:"dial_timeout_ms,omitempty"`
 }
 
 func (r Remote) prepare() (Remote, *tls.Config, error) {
@@ -43,6 +44,9 @@ func (r Remote) prepare() (Remote, *tls.Config, error) {
 	}
 	if r.ServerName == "" {
 		return r, nil, errors.New("server_name is required")
+	}
+	if ip := r.AllowPingFrom; ip.IsValid() && (!ip.IsGlobalUnicast() || ip.Is4In6() || ip.Zone() != "") {
+		return r, nil, errors.New("allow_ping_from must be an unzoned unicast peer address")
 	}
 	if r.Token != "" && r.TokenEnv != "" {
 		return r, nil, errors.New("token and token_env are mutually exclusive")

@@ -432,6 +432,7 @@ impl Engine {
                 token: String::new(),
                 token_env: String::new(),
                 ca_file: String::new(),
+                allow_ping_from: None,
                 protocols: vec![],
                 dial_timeout_ms: 15000,
             };
