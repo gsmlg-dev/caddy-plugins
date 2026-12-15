@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -522,7 +523,31 @@ func handleHTTPForward(writer http.ResponseWriter, request *http.Request, transp
 		}
 	}
 	writer.WriteHeader(response.StatusCode)
-	_, _ = io.Copy(writer, response.Body)
+	var dst io.Writer = writer
+	mediaType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if response.ContentLength < 0 || mediaType == "text/event-stream" {
+		controller := http.NewResponseController(writer)
+		if err := controller.Flush(); err == nil {
+			dst = streamingWriter{writer, controller}
+		} else if !errors.Is(err, http.ErrNotSupported) {
+			return
+		}
+	}
+	_, _ = io.Copy(dst, response.Body)
+}
+
+// Flush synchronously so a slow downstream still backpressures the upstream.
+type streamingWriter struct {
+	io.Writer
+	controller *http.ResponseController
+}
+
+func (w streamingWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if err == nil {
+		err = w.controller.Flush()
+	}
+	return n, err
 }
 
 func removeHopHeaders(header http.Header) {
