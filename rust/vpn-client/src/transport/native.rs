@@ -1,6 +1,15 @@
 use super::*;
 use std::{collections::HashMap, net::SocketAddr, sync::Mutex, time::Duration};
 
+// Context zero cannot be reused after IP Open, even on cancellation or
+// ambiguous failure. A new IP association must get a fresh QUIC connection.
+struct IpConnection(quinn::Connection);
+impl Drop for IpConnection {
+    fn drop(&mut self) {
+        self.0.close(0u32.into(), b"IP association ended");
+    }
+}
+
 pub struct Native {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,
@@ -85,9 +94,10 @@ impl Native {
         if mode == "ip" && self.connection.max_datagram_size().unwrap_or(0) < 1281 {
             bail!("QUIC DATAGRAM payload cannot carry the 1280 byte IP profile");
         }
+        let is_ip = mode == "ip";
+        let ip_connection = is_ip.then(|| IpConnection(self.connection.clone()));
         let (send, mut receive, info) = self.open(mode, target, mtu).await?;
         let context = info.context_id;
-        let is_ip = mode == "ip";
         if (mode == "ip" && context != 0) || (mode == "udp" && context == 0) {
             bail!("server returned invalid association context");
         }
@@ -110,6 +120,7 @@ impl Native {
         let conn = self.connection.clone();
         let task = tokio::spawn(async move {
             let _guard = guard;
+            let _ip_connection = ip_connection;
             let mut send = send;
             let mut buf = [0; 1];
             loop {

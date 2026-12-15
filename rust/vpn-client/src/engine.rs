@@ -9,12 +9,12 @@ use serde::Serialize;
 use std::{
     collections::BTreeMap,
     net::IpAddr,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Mutex, mpsc},
+    sync::{OnceCell, mpsc},
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -42,6 +42,49 @@ mod tests {
                 .expect("fell back to DIRECT");
             assert!(transport::terminal(&error));
         }
+    }
+    #[tokio::test]
+    async fn shared_ip_handshake_failure_isolated_from_proxy_and_retried_next_time() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let engine = Engine::new(serde_json::from_value(serde_json::json!({
+            "outbounds":{"edge":{"address":listener.local_addr()?.to_string(),
+                "server_name":"vpn.test","token":"test","protocols":["h2"],"dial_timeout_ms":1000}},
+            "default_outbound":"edge"
+        }))?)?;
+        // Two IP selectors share one attempt. The proxy and the subsequent
+        // reconnect each start another. Close after receiving the ClientHello.
+        let server = async {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await?;
+                assert_eq!(stream.read_u8().await?, 22);
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let clients = async {
+            let (first, second, proxy) = tokio::join!(
+                engine.named_for("edge", true),
+                engine.named_for("edge", true),
+                engine.named("edge")
+            );
+            let retry = engine.named_for("edge", true).await;
+            let [first, second, proxy, retry] = [first, second, proxy, retry].map(|result| {
+                result
+                    .err()
+                    .expect("handshake succeeded unexpectedly")
+                    .downcast::<ConnectError>()
+                    .unwrap()
+                    .0
+            });
+            assert!(Arc::ptr_eq(&first, &second));
+            assert!(!Arc::ptr_eq(&first, &proxy));
+            assert!(!Arc::ptr_eq(&first, &retry));
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::try_join!(server, clients)
+        })
+        .await??;
+        Ok(())
     }
     #[test]
     fn shared_ip_does_not_select_direct_by_the_last_dns_answer() {
@@ -142,10 +185,50 @@ impl DnsEntry {
     }
 }
 
+// Share the outcome of one handshake across simultaneous selectors, including
+// the original error chain used to distinguish terminal TLS failures.
+#[derive(Clone, Debug)]
+struct ConnectError(Arc<anyhow::Error>);
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for ConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref().as_ref())
+    }
+}
+
+type Attempt = Arc<OnceCell<Result<Arc<dyn Remote>, ConnectError>>>;
+
+#[derive(Default)]
+struct Connections {
+    // Native IP context zero is connection-scoped. Ending an IP session
+    // must not disconnect proxy streams that happen to use the same node.
+    ip: Mutex<Attempt>,
+    proxy: Mutex<Attempt>,
+}
+
+impl Connections {
+    fn attempt(&self, ip: bool) -> Attempt {
+        let slot = if ip { &self.ip } else { &self.proxy };
+        let mut current = slot.lock().unwrap();
+        if let Some(outcome) = current.get()
+            && !matches!(outcome, Ok(remote) if !remote.closed())
+        {
+            *current = Attempt::default();
+        }
+        current.clone()
+    }
+}
+
 pub struct Engine {
     pub config: Config,
     pub policy: Policy,
-    remotes: BTreeMap<String, Mutex<Option<Arc<dyn Remote>>>>,
+    remotes: BTreeMap<String, Connections>,
     pub health: RwLock<BTreeMap<String, Health>>,
     pub dns_cache: RwLock<BTreeMap<IpAddr, DnsEntry>>,
 }
@@ -153,7 +236,7 @@ pub struct Engine {
 impl Engine {
     #[cfg(test)]
     pub(crate) async fn inject_remote(&self, name: &str, remote: Arc<dyn Remote>) {
-        *self.remotes.get(name).unwrap().lock().await = Some(remote);
+        *self.remotes[name].ip.lock().unwrap() = Arc::new(OnceCell::new_with(Some(Ok(remote))));
     }
     pub fn new(config: Config) -> Result<Arc<Self>> {
         config.validate()?;
@@ -161,7 +244,7 @@ impl Engine {
         let remotes = config
             .outbounds
             .keys()
-            .map(|n| (n.clone(), Mutex::new(None)))
+            .map(|n| (n.clone(), Connections::default()))
             .collect();
         Ok(Arc::new(Self {
             config,
@@ -189,17 +272,27 @@ impl Engine {
         Ok(meta)
     }
     pub async fn named(&self, name: &str) -> Result<Arc<dyn Remote>> {
-        let cfg = self
-            .config
-            .outbounds
+        self.named_for(name, false).await
+    }
+    async fn named_for(&self, name: &str, ip: bool) -> Result<Arc<dyn Remote>> {
+        let slots = self
+            .remotes
             .get(name)
             .context("target is not a VPN outbound")?;
-        let mut remote = self.remotes.get(name).unwrap().lock().await;
-        if let Some(remote) = remote.as_ref()
-            && !remote.closed()
-        {
-            return Ok(remote.clone());
-        }
+        // Only cell replacement takes the mutex. No lock spans transport I/O.
+        // If the initializer is canceled, another waiter can take over.
+        let attempt = slots.attempt(ip);
+        let result = attempt
+            .get_or_init(|| async {
+                self.connect_remote(name)
+                    .await
+                    .map_err(|err| ConnectError(Arc::new(err)))
+            })
+            .await;
+        Ok(result.clone()?)
+    }
+    async fn connect_remote(&self, name: &str) -> Result<Arc<dyn Remote>> {
+        let cfg = &self.config.outbounds[name];
         let started = Instant::now();
         match transport::connect(cfg).await {
             Ok(connection) => {
@@ -211,7 +304,6 @@ impl Engine {
                         protocol: connection.protocol().into(),
                     },
                 );
-                *remote = Some(connection.clone());
                 Ok(connection)
             }
             // A terminal failure must not make DIRECT the first candidate
@@ -264,6 +356,12 @@ impl Engine {
         }
     }
     pub async fn select(&self, name: &str) -> Result<(String, Option<Arc<dyn Remote>>)> {
+        self.select_for(name, false).await
+    }
+    pub(crate) async fn select_ip(&self, name: &str) -> Result<(String, Option<Arc<dyn Remote>>)> {
+        self.select_for(name, true).await
+    }
+    async fn select_for(&self, name: &str, ip: bool) -> Result<(String, Option<Arc<dyn Remote>>)> {
         let mut errors = vec![];
         for candidate in self.candidates(name) {
             if candidate == "reject" {
@@ -272,7 +370,7 @@ impl Engine {
             if candidate == "direct" {
                 return Ok((candidate, None));
             }
-            match self.named(&candidate).await {
+            match self.named_for(&candidate, ip).await {
                 Ok(remote) => return Ok((candidate, Some(remote))),
                 Err(error) => {
                     if transport::terminal(&error) {
@@ -354,7 +452,7 @@ impl Engine {
         ))
     }
     pub async fn ip(&self, outbound: &str, mtu: u32) -> Result<PacketTunnel> {
-        let (_, remote) = self.select(outbound).await?;
+        let (_, remote) = self.select_ip(outbound).await?;
         let remote = remote.context(
             "TUN packet mode requires a VPN outbound; direct/reject are handled by system routes",
         )?;
