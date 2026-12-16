@@ -54,8 +54,9 @@ curl --proxy-http2 --proxy https://proxy.example.com:443 \
 
 - `forward_proxy <domain>` selects one TLS SNI. Other names continue through
   the Caddy route.
-- Repeat `basic_auth <username> <password>` for additional accounts. At least
-  one account is required. Invalid credentials receive 407.
+- Repeat `basic_auth <username> <password>` for additional static accounts,
+  or configure the SecretHub delegation described below. The two authentication
+  modes are mutually exclusive. Invalid credentials receive 407.
 - `protocols` defaults to `h3 h2`. Set a list of allowed versions from `h1`,
   `h2` and `h3`. A disallowed version returns 505 before authentication.
   The client chooses the order in which to try allowed versions.
@@ -71,6 +72,57 @@ curl --proxy-http2 --proxy https://proxy.example.com:443 \
   the HTTP server discards the destination `:scheme` before calling Caddy.
   The local relay sets this automatically. Missing or conflicting destination
   information returns 400. The proxy removes this header before forwarding.
+
+### SecretHub Agent authentication
+
+Build Caddy with this plugin and
+`github.com/gsmlg-dev/secrethub/caddy-secrethub-pki`. The binary must register
+`http.handlers.secrethub_http_auth`. Configure a dedicated Agent provider with
+field `http_proxy`, bound to a Core-authorized HTTP proxy verifier document.
+See [SecretHub authentication setup](https://github.com/gsmlg-dev/secrethub/blob/main/docs/deployment/caddy-authentication.md)
+for the binding, source read grant, private socket permissions, and verifier
+rotation workflow.
+
+Replace the `basic_auth` lines in the existing TLS proxy route with this block.
+Socket paths and binding IDs belong in configuration. Passwords and verifier
+values remain in the SecretHub workflow.
+
+```caddyfile
+forward_proxy proxy.example.com {
+	protocols h3 h2
+	ports 80 443
+	secrethub_auth {
+		socket /run/secrethub-credentials/forward-proxy.sock
+		realm SecretHub
+		timeout 5s
+	}
+}
+```
+
+The equivalent handler JSON contains `"secrethub_auth": {"socket":
+"/run/secrethub-credentials/forward-proxy.sock", "realm": "SecretHub",
+"timeout": 5000000000}`. Timeout is in nanoseconds in JSON, defaults to five
+seconds, and accepts one millisecond through thirty seconds. Authentication
+mode is fixed to `proxy`. This block accepts only `socket`, `realm` and
+`timeout`. A configuration combining it with `accounts`, `username`,
+`password`, or Caddyfile `basic_auth` is rejected. A missing authentication
+module or an invalid socket configuration prevents startup.
+
+For matching proxy SNI and an allowed HTTP version, the handler delegates the
+request directly to the SecretHub module before forwarding or dialing a
+CONNECT target. Missing and rejected credentials receive a 407 challenge.
+An unavailable Agent, Core authorization, or audit journal returns 503.
+Successful authentication consumes `Proxy-Authorization` and preserves
+`Authorization` for the destination. Client headers never select another
+binding or authorize forwarding independently of the Agent decision. Existing
+port restrictions, DNS address filtering, privacy settings and protocol defaults
+continue to apply. Other TLS names continue through the Caddy route.
+
+Each new authentication checks the Core binding and source revision. Disable
+or rotate the binding through SecretHub to affect subsequent requests. Existing
+CONNECT tunnels continue until their normal shutdown. Verify a packaged build
+against the real Agent and authorized destinations before migrating a live
+proxy. See [integration issue #2](https://github.com/gsmlg-dev/caddy-plugins/issues/2).
 
 ### HTTP privacy
 

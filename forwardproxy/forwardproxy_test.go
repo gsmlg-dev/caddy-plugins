@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -97,6 +98,69 @@ func TestForwardProxyDefaultProtocols(t *testing.T) {
 		var status caddyhttp.HandlerError
 		if !errors.As(err, &status) || status.StatusCode != want {
 			t.Errorf("HTTP/%d: got %v, want %d", major, err, want)
+		}
+	}
+}
+
+func TestForwardProxySecretHubAdapter(t *testing.T) {
+	const input = `https://:8443 {
+ forward_proxy proxy.example.test {
+  secrethub_auth {
+   socket /run/secrethub-credentials/proxy.sock
+   realm Managed
+   timeout 2s
+  }
+  protocols h1 h2 h3
+  ports 80 443
+ }
+}`
+	adapted, _, err := caddyconfig.GetAdapter("caddyfile").Adapt([]byte(input), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(adapted, &result); err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	var walk func(any)
+	walk = func(value any) {
+		switch v := value.(type) {
+		case []any:
+			for _, item := range v {
+				walk(item)
+			}
+		case map[string]any:
+			if v["handler"] == "forward_proxy" {
+				found = true
+				want := map[string]any{"socket": "/run/secrethub-credentials/proxy.sock", "realm": "Managed", "timeout": float64(2000000000)}
+				if !reflect.DeepEqual(v["secrethub_auth"], want) {
+					t.Fatalf("unexpected delegate config: %v", v["secrethub_auth"])
+				}
+				if _, ok := v["accounts"]; ok {
+					t.Fatal("adapter injected static accounts")
+				}
+			}
+			for _, item := range v {
+				walk(item)
+			}
+		}
+	}
+	walk(result)
+	if !found {
+		t.Fatal("missing delegated forward proxy")
+	}
+	for _, config := range []string{
+		strings.Replace(input, "protocols h1 h2 h3", "basic_auth alice password", 1),
+		strings.Replace(input, "realm Managed", "mode basic", 1),
+		strings.Replace(input, "realm Managed", "realm First\n realm Second", 1),
+		strings.Replace(input, "timeout 2s", "timeout 0s", 1),
+		strings.Replace(input, "timeout 2s", "timeout 31s", 1),
+		strings.Replace(input, "socket /run/secrethub-credentials/proxy.sock", "", 1),
+		strings.Replace(input, "protocols h1 h2 h3", "secrethub_auth {\n socket /run/secrethub-credentials/other.sock\n }", 1),
+	} {
+		if _, _, err := caddyconfig.GetAdapter("caddyfile").Adapt([]byte(config), nil); err == nil {
+			t.Error("accepted invalid SecretHub authentication configuration")
 		}
 	}
 }

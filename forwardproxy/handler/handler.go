@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -27,25 +28,35 @@ type Account struct {
 	Password string `json:"password"`
 }
 
+// SecretHubAuth delegates proxy credential verification to the registered
+// SecretHub HTTP authentication module. The authentication mode is always proxy.
+type SecretHubAuth struct {
+	Socket  string         `json:"socket"`
+	Realm   string         `json:"realm,omitempty"`
+	Timeout caddy.Duration `json:"timeout,omitempty"`
+}
+
 // Handler accepts forward proxy requests on one TLS server name. The request
 // authority contains the destination, including for HTTP/3 CONNECT.
 type Handler struct {
-	Domain    string    `json:"domain"`
-	Accounts  []Account `json:"accounts,omitempty"`
-	Username  string    `json:"username,omitempty"`
-	Password  string    `json:"password,omitempty"`
-	Ports     []int     `json:"ports,omitempty"`
-	Protocols []string  `json:"protocols,omitempty"`
+	Domain        string         `json:"domain"`
+	Accounts      []Account      `json:"accounts,omitempty"`
+	Username      string         `json:"username,omitempty"`
+	Password      string         `json:"password,omitempty"`
+	Ports         []int          `json:"ports,omitempty"`
+	Protocols     []string       `json:"protocols,omitempty"`
+	SecretHubAuth *SecretHubAuth `json:"secrethub_auth,omitempty"`
 
 	// Both default to true. Only an explicit false opts into disclosure.
 	HideVia *bool `json:"hide_via,omitempty"`
 	HideIP  *bool `json:"hide_ip,omitempty"`
 
-	sni         string
-	versions    map[int]bool
-	credentials [][sha256.Size]byte
-	egress      *egressDialer
-	transport   *http.Transport
+	sni           string
+	versions      map[int]bool
+	credentials   [][sha256.Size]byte
+	egress        *egressDialer
+	transport     *http.Transport
+	authenticator caddyhttp.MiddlewareHandler
 }
 
 func (Handler) CaddyModule() caddy.ModuleInfo {
@@ -65,6 +76,44 @@ func (s *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.Err("basic_auth requires a username and password")
 			}
 			s.Accounts = append(s.Accounts, a)
+		case "secrethub_auth":
+			if s.SecretHubAuth != nil {
+				return d.Err("secrethub_auth can only be specified once")
+			}
+			if d.NextArg() {
+				return d.ArgErr()
+			}
+			auth := new(SecretHubAuth)
+			seen := make(map[string]bool)
+			for nesting := d.Nesting(); d.NextBlock(nesting); {
+				key := d.Val()
+				if seen[key] {
+					return d.Err("duplicate secrethub_auth option")
+				}
+				seen[key] = true
+				var value string
+				if !d.AllArgs(&value) || d.NextBlock(d.Nesting()) {
+					return d.ArgErr()
+				}
+				switch key {
+				case "socket":
+					auth.Socket = value
+				case "realm":
+					auth.Realm = value
+				case "timeout":
+					duration, err := time.ParseDuration(value)
+					if err != nil || duration < time.Millisecond || duration > 30*time.Second {
+						return d.Err("secrethub_auth timeout must be between 1ms and 30s")
+					}
+					auth.Timeout = caddy.Duration(duration)
+				default:
+					return d.Errf("unknown secrethub_auth option %q", key)
+				}
+			}
+			if auth.Socket == "" {
+				return d.Err("secrethub_auth requires a socket")
+			}
+			s.SecretHubAuth = auth
 		case "ports":
 			args := d.RemainingArgs()
 			if len(args) == 0 {
@@ -106,8 +155,11 @@ func (s *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			return d.Errf("unknown forward proxy option %q", d.Val())
 		}
 	}
-	if len(s.Accounts) == 0 {
-		return d.Err("forward proxy requires basic_auth")
+	if s.SecretHubAuth != nil && len(s.Accounts) > 0 {
+		return d.Err("secrethub_auth cannot be combined with basic_auth")
+	}
+	if s.SecretHubAuth == nil && len(s.Accounts) == 0 {
+		return d.Err("forward proxy requires basic_auth or secrethub_auth")
 	}
 	return nil
 }
@@ -142,7 +194,7 @@ func ResolveCredentials(username, password string) (string, string, error) {
 	return user, pass, nil
 }
 
-func (s *Handler) Provision(_ caddy.Context) error {
+func (s *Handler) Provision(ctx caddy.Context) error {
 	domain, err := idna.Lookup.ToASCII(strings.TrimSuffix(s.Domain, "."))
 	if err != nil || domain == "" || net.ParseIP(domain) != nil || strings.Contains(domain, "..") || strings.HasPrefix(domain, ".") {
 		return errors.New("forward proxy requires a single DNS name for TLS SNI")
@@ -160,8 +212,30 @@ func (s *Handler) Provision(_ caddy.Context) error {
 	if s.Username != "" || s.Password != "" {
 		accounts = append([]Account{{Username: s.Username, Password: s.Password}}, accounts...)
 	}
-	if len(accounts) == 0 {
-		return errors.New("forward proxy requires at least one account")
+	if s.SecretHubAuth != nil {
+		if len(accounts) != 0 {
+			return errors.New("secrethub_auth cannot be combined with static accounts")
+		}
+		// The module ID and mode are fixed. Configuration cannot choose an
+		// arbitrary middleware or turn proxy verification into origin auth.
+		config, err := json.Marshal(struct {
+			Mode string `json:"mode"`
+			*SecretHubAuth
+		}{Mode: "proxy", SecretHubAuth: s.SecretHubAuth})
+		if err != nil {
+			return err
+		}
+		module, err := ctx.LoadModuleByID("http.handlers.secrethub_http_auth", config)
+		if err != nil {
+			return fmt.Errorf("loading SecretHub proxy authentication: %w", err)
+		}
+		var ok bool
+		s.authenticator, ok = module.(caddyhttp.MiddlewareHandler)
+		if !ok {
+			return errors.New("SecretHub authentication module must implement an HTTP middleware")
+		}
+	} else if len(accounts) == 0 {
+		return errors.New("forward proxy requires static accounts or secrethub_auth")
 	}
 	names := make(map[string]bool, len(accounts))
 	s.credentials = make([][sha256.Size]byte, 0, len(accounts))
@@ -215,6 +289,14 @@ func (s *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	if !s.versions[r.ProtoMajor] {
 		return caddyhttp.Error(http.StatusHTTPVersionNotSupported, errors.New("HTTP version is disabled for this proxy"))
 	}
+	if s.SecretHubAuth != nil {
+		if s.authenticator == nil {
+			return caddyhttp.Error(http.StatusServiceUnavailable, errors.New("SecretHub proxy authentication unavailable"))
+		}
+		return s.authenticator.ServeHTTP(w, r, caddyhttp.HandlerFunc(func(w http.ResponseWriter, authorized *http.Request) error {
+			return s.serveAuthenticated(w, authorized, next)
+		}))
+	}
 	scheme, token, _ := strings.Cut(r.Header.Get("Proxy-Authorization"), " ")
 	digest := sha256.Sum256([]byte(token))
 	matched := 0
@@ -226,6 +308,10 @@ func (s *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		return caddyhttp.Error(http.StatusProxyAuthRequired, errors.New("proxy authentication required"))
 	}
 
+	return s.serveAuthenticated(w, r, next)
+}
+
+func (s *Handler) serveAuthenticated(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	if r.Method == http.MethodConnect {
 		return s.connect(w, r)
 	}

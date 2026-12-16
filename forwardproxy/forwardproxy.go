@@ -10,6 +10,7 @@ import (
 
 type Handler = handler.Handler
 type Account = handler.Account
+type SecretHubAuth = handler.SecretHubAuth
 
 func init() {
 	caddy.RegisterModule(Handler{})
