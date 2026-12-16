@@ -37,6 +37,10 @@ type Handler struct {
 	Ports     []int     `json:"ports,omitempty"`
 	Protocols []string  `json:"protocols,omitempty"`
 
+	// Both default to true. Only an explicit false opts into disclosure.
+	HideVia *bool `json:"hide_via,omitempty"`
+	HideIP  *bool `json:"hide_ip,omitempty"`
+
 	sni         string
 	versions    map[int]bool
 	credentials [][sha256.Size]byte
@@ -80,6 +84,23 @@ func (s *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			s.Protocols = d.RemainingArgs()
 			if _, err := proxyHTTPVersions(s.Protocols); err != nil {
 				return d.Err(err.Error())
+			}
+		case "hide_via", "hide_ip":
+			name := d.Val()
+			setting := &s.HideVia
+			if name == "hide_ip" {
+				setting = &s.HideIP
+			}
+			if *setting != nil {
+				return d.Errf("%s can only be specified once", name)
+			}
+			switch args := d.RemainingArgs(); {
+			case len(args) == 0, len(args) == 1 && args[0] == "true":
+				*setting = new(true)
+			case len(args) == 1 && args[0] == "false":
+				*setting = new(false)
+			default:
+				return d.Errf("%s expects true or false", name)
 			}
 		default:
 			return d.Errf("unknown forward proxy option %q", d.Val())

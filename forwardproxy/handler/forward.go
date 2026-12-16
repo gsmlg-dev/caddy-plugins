@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"strings"
 
@@ -73,6 +74,7 @@ func (s *Handler) forwardHTTP(w http.ResponseWriter, r *http.Request, next caddy
 	// Reuse the standard HTTP streaming and hop-by-hop header handling.
 	// Only the destination changes per request. The transport and its
 	// connection pool live for the lifetime of this Caddy handler.
+	hideVia := s.HideVia == nil || *s.HideVia
 	var forwardErr error
 	proxy := httputil.ReverseProxy{
 		Transport: s.transport,
@@ -84,11 +86,21 @@ func (s *Handler) forwardHTTP(w http.ResponseWriter, r *http.Request, next caddy
 			p.Out.Host = target.Host
 			p.Out.URL.RawQuery = p.In.URL.RawQuery
 			p.Out.RequestURI = ""
-			p.Out.Header.Add("Via", fmt.Sprintf("%d.%d caddy", p.In.ProtoMajor, p.In.ProtoMinor))
+			s.setClientIP(p)
+			if hideVia {
+				p.Out.Header.Del("Via")
+				p.Out.Trailer.Del("Via")
+			} else {
+				p.Out.Header.Add("Via", fmt.Sprintf("%d.%d caddy", p.In.ProtoMajor, p.In.ProtoMinor))
+			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			w.Header().Del("Server")
-			resp.Header.Add("Via", fmt.Sprintf("%d.%d caddy", resp.ProtoMajor, resp.ProtoMinor))
+			if hideVia {
+				resp.Header.Del("Via")
+			} else {
+				resp.Header.Add("Via", fmt.Sprintf("%d.%d caddy", resp.ProtoMajor, resp.ProtoMinor))
+			}
 			return nil
 		},
 		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, err error) {
@@ -97,6 +109,31 @@ func (s *Handler) forwardHTTP(w http.ResponseWriter, r *http.Request, next caddy
 	}
 	proxy.ServeHTTP(w, r)
 	return forwardErr
+}
+
+func (s *Handler) setClientIP(p *httputil.ProxyRequest) {
+	// Never trust client-provided addresses, including in request trailers.
+	for _, key := range []string{
+		"Forwarded", "X-Forwarded-For", "X-Original-Forwarded-For", "X-Real-IP",
+		"Client-IP", "X-Client-IP", "CF-Connecting-IP", "CF-Connecting-IPv6", "True-Client-IP",
+	} {
+		p.Out.Header.Del(key)
+		p.Out.Trailer.Del(key)
+	}
+	if s.HideIP == nil || *s.HideIP {
+		return
+	}
+	peer, err := netip.ParseAddrPort(p.In.RemoteAddr)
+	if err != nil {
+		return
+	}
+	ip := peer.Addr().Unmap().WithZone("")
+	node := ip.String()
+	p.Out.Header.Set("X-Forwarded-For", node)
+	if ip.Is6() {
+		node = "[" + node + "]"
+	}
+	p.Out.Header.Set("Forwarded", `for="`+node+`"`)
 }
 
 func destinationError(err error) error {

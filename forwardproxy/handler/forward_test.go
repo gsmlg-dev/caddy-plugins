@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +47,7 @@ func TestForwardHTTPOriginAndAbsoluteForm(t *testing.T) {
 			r.RequestURI != "/file%2Fpart?q=a%2Fb&raw=x;y" || r.Header.Get("Authorization") != "Bearer origin" {
 			t.Error("method, authority, raw URI, origin authorization or request body changed")
 		}
-		for _, key := range []string{"Proxy-Authorization", "Proxy-Target-Scheme", "Proxy-Tunnel-Framing", "Proxy-Connection", "X-Private", "X-Forwarded-For"} {
+		for _, key := range []string{"Proxy-Authorization", "Proxy-Target-Scheme", "Proxy-Tunnel-Framing", "Proxy-Connection", "X-Private", "X-Forwarded-For", "Forwarded", "Via"} {
 			if r.Header.Get(key) != "" {
 				t.Errorf("%s was sent to the origin", key)
 			}
@@ -97,13 +99,95 @@ func TestForwardHTTPOriginAndAbsoluteForm(t *testing.T) {
 		}
 		resp := rec.Result()
 		resp.Body.Close()
-		if rec.Code != 201 || rec.Body.String() != "received" || resp.Header.Get("X-Origin") != "yes" ||
+		if rec.Code != 201 || rec.Body.String() != "received" || resp.Header.Get("X-Origin") != "yes" || resp.Header.Get("Via") != "" ||
 			resp.Header.Get("X-Hop") != "" || resp.Header.Get("Proxy-Authenticate") != "" || resp.Trailer.Get("X-Finished") != "yes" {
 			t.Errorf("HTTP/%d: unexpected response, headers or trailers", major)
 		}
 		if r.Header.Get("Proxy-Authorization") == "" || r.Header.Get("X-Private") == "" || r.URL.String() != target {
 			t.Error("incoming request was modified")
 		}
+	}
+}
+
+func TestForwardHTTPPrivacy(t *testing.T) {
+	clientIPHeaders := []string{"X-Real-IP", "Client-IP", "X-Client-IP", "CF-Connecting-IP", "CF-Connecting-IPv6", "True-Client-IP", "X-Original-Forwarded-For"}
+	for _, tc := range []struct {
+		name, config, peer, wantIP, wantForwarded string
+		wantVia                                   bool
+	}{
+		{"defaults", `{}`, "192.0.2.1:1234", "", "", false},
+		{"explicit privacy", `{"hide_ip":true,"hide_via":true}`, "192.0.2.1:1234", "", "", false},
+		{"via only", `{"hide_via":false}`, "192.0.2.1:1234", "", "", true},
+		{"IPv4 only", `{"hide_ip":false}`, "192.0.2.1:1234", "192.0.2.1", `for="192.0.2.1"`, false},
+		{"IPv6 and via", `{"hide_ip":false,"hide_via":false}`, "[2001:db8::1]:1234", "2001:db8::1", `for="[2001:db8::1]"`, true},
+		{"invalid peer", `{"hide_ip":false}`, "not-an-address", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := Handler{Domain: "proxy.example.test", Username: "test", Password: "test", Protocols: []string{"h1"}}
+			if err := json.Unmarshal([]byte(tc.config), &h); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Provision(caddy.Context{}); err != nil {
+				t.Fatal(err)
+			}
+			defer h.Cleanup()
+
+			var requestVia, responseVia []string
+			if tc.wantVia {
+				requestVia = []string{"1.0 relay", "1.1 caddy"}
+				responseVia = []string{"1.0 cache", "1.1 caddy"}
+			}
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Values("Via"); !slices.Equal(got, requestVia) {
+					t.Errorf("request Via = %q, want %q", got, requestVia)
+				}
+				if got := r.Header.Get("Forwarded"); got != tc.wantForwarded || len(r.Header.Values("Forwarded")) > 1 {
+					t.Errorf("Forwarded = %q, want %q", r.Header.Values("Forwarded"), tc.wantForwarded)
+				}
+				if got := r.Header.Get("X-Forwarded-For"); got != tc.wantIP || len(r.Header.Values("X-Forwarded-For")) > 1 {
+					t.Errorf("X-Forwarded-For = %q, want %q", r.Header.Values("X-Forwarded-For"), tc.wantIP)
+				}
+				for _, key := range clientIPHeaders {
+					if r.Header.Get(key) != "" {
+						t.Errorf("untrusted %s reached the origin", key)
+					}
+				}
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Error(err)
+				}
+				if r.Trailer.Get("X-Finished") != "yes" || len(r.Trailer) != 1 {
+					t.Errorf("unexpected request trailers: %v", r.Trailer)
+				}
+				w.Header().Set("Via", "1.0 cache")
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer origin.Close()
+			h.egress.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return new(net.Dialer).DialContext(ctx, network, origin.Listener.Addr().String())
+			}
+
+			r := authorizedRequest(http.MethodPost, "http://192.0.2.10/", strings.NewReader("payload"))
+			r.ContentLength = -1
+			r.RemoteAddr = tc.peer
+			r.Header.Set("Via", "1.0 relay")
+			for _, key := range append([]string{"Forwarded", "X-Forwarded-For"}, clientIPHeaders...) {
+				r.Header.Set(key, "198.51.100.22")
+			}
+			r.Trailer = http.Header{"X-Finished": {"yes"}, "Forwarded": {"for=198.51.100.22"}, "X-Real-Ip": {"198.51.100.22"}}
+			if !tc.wantVia {
+				r.Trailer.Set("Via", "1.0 relay")
+			}
+			rec := httptest.NewRecorder()
+			if err := h.ServeHTTP(rec, r, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := rec.Header().Values("Via"); rec.Code != http.StatusNoContent || !slices.Equal(got, responseVia) {
+				t.Errorf("HTTP %d, response Via = %q, want 204 and %q", rec.Code, got, responseVia)
+			}
+			if r.Header.Get("Via") != "1.0 relay" || r.Header.Get("X-Real-IP") != "198.51.100.22" {
+				t.Error("privacy filtering changed the incoming request")
+			}
+		})
 	}
 }
 

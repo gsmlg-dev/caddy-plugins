@@ -27,6 +27,8 @@ https://, proxy.example.com, web.example.com {
 			basic_auth {env.PROXY_USER} {env.PROXY_PASSWORD}
 			protocols h3 h2
 			ports 80 443
+			hide_via true
+			hide_ip true
 		}
 
 		@web {
@@ -70,6 +72,31 @@ curl --proxy-http2 --proxy https://proxy.example.com:443 \
   The local relay sets this automatically. Missing or conflicting destination
   information returns 400. The proxy removes this header before forwarding.
 
+### HTTP privacy
+
+Both settings default to `true` on `forward_proxy` and `proxy_server`. You can
+omit both lines in the example. A bare `hide_via` or `hide_ip` also means
+`true`. Each option may appear once. In JSON, use the same names with boolean
+values, for example `"hide_via": false, "hide_ip": true` to identify the proxy
+while keeping the client address private.
+
+| Option | Default behavior | With `false` |
+| --- | --- | --- |
+| `hide_via` | Strip `Via` from forwarded request headers, request trailers and final response headers. Add no Caddy entry. | Preserve the existing chain and append Caddy's `Via` entry to request and response headers. |
+| `hide_ip` | Send no client IP headers to the destination. | Set `Forwarded` and `X-Forwarded-For` from the connection peer IP, without the source port. Omit both if the peer address cannot be parsed. |
+
+The proxy discards client-supplied `Forwarded`, `X-Forwarded-For`,
+`X-Original-Forwarded-For`, `X-Real-IP`, `Client-IP`, `X-Client-IP`,
+`CF-Connecting-IP`, `CF-Connecting-IPv6` and `True-Client-IP` from request
+headers and trailers in either mode. For example, with `hide_ip false` a peer
+at `[2001:db8::1]:1234` produces `Forwarded: for="[2001:db8::1]"` and
+`X-Forwarded-For: 2001:db8::1`.
+
+These settings apply to ordinary HTTP forwarding. CONNECT carries the
+application's bytes unchanged. Destinations still see the proxy's egress IP.
+Applications can send identifying information in cookies, custom fields or
+tunnel payloads. The settings do not change Caddy's access logs.
+
 ### Tunnel shutdown
 
 HTTP/3 uses a QUIC FIN to finish the download independently of the upload.
@@ -97,7 +124,9 @@ implementation and retains its original protocol defaults. The aggregate
 `all` package registers both directives.
 
 This plugin uses the same module ID as `github.com/caddyserver/forwardproxy`.
-Include only one of those two packages in each binary. When migrating, use
-the explicit domain and options shown above. The upstream plugin's
-`upstream`, `acl`, and other plugin-specific options are outside this
-configuration format.
+Include only one of those two packages in each binary. When migrating from
+a chained proxy such as 3proxy, configure the TLS domain and accounts above.
+Remove `upstream` and `acl` from the handler. Review destination ports, DNS
+and any restrictions previously enforced by the other proxy before switching
+to direct egress. Bare `hide_ip` and `hide_via` can stay in the configuration.
+For clients using HTTP/1.1, include `h1` in `protocols`.

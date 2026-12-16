@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/caddyserver/caddy/v2"
@@ -20,6 +21,8 @@ func TestForwardProxyAdapter(t *testing.T) {
 		basic_auth alice {env.PROXY_PASS}
 		ports 80 443 8443
 		protocols h3 h2
+		hide_via
+		hide_ip false
 	}
 }`
 	config, _, err := caddyconfig.GetAdapter("caddyfile").Adapt([]byte(input), nil)
@@ -51,6 +54,7 @@ func TestForwardProxyAdapter(t *testing.T) {
 				}
 				if h.Domain != "proxy.example.test" || !slices.Equal(h.Protocols, []string{"h3", "h2"}) ||
 					!slices.Equal(h.Ports, []int{80, 443, 8443}) ||
+					h.HideVia == nil || !*h.HideVia || h.HideIP == nil || *h.HideIP ||
 					!slices.Equal(h.Accounts, []Account{{Username: "alice", Password: "{env.PROXY_PASS}"}}) {
 					t.Fatal("unexpected adapted forward_proxy configuration")
 				}
@@ -59,6 +63,24 @@ func TestForwardProxyAdapter(t *testing.T) {
 		}
 	}
 	t.Fatal("missing forward_proxy handler")
+}
+
+func TestForwardProxyRejectsInvalidPrivacyOptions(t *testing.T) {
+	const input = `https://:8443 {
+	forward_proxy proxy.example.test {
+		basic_auth alice {env.PROXY_PASS}
+		OPTION
+	}
+}`
+	adapter := caddyconfig.GetAdapter("caddyfile")
+	for _, option := range []string{"hide_via", "hide_ip"} {
+		for _, args := range []string{" off", " true false", " false\n\t\t" + option} {
+			cfg := strings.Replace(input, "OPTION", option+args, 1)
+			if _, _, err := adapter.Adapt([]byte(cfg), nil); err == nil {
+				t.Errorf("accepted invalid option %q", option+args)
+			}
+		}
+	}
 }
 
 func TestForwardProxyDefaultProtocols(t *testing.T) {

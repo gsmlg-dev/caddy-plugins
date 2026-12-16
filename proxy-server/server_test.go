@@ -24,6 +24,8 @@ func TestProxyServerAdapter(t *testing.T) {
 		basic_auth second {env.RELAY_TEST_PASSWORD_TWO}
 		ports 80 443 8080
 		protocols h3 h2
+		hide_ip true
+		hide_via false
 	}
 }`
 	t.Setenv("RELAY_TEST_PASSWORD", "only-at-runtime")
@@ -61,6 +63,9 @@ func TestProxyServerAdapter(t *testing.T) {
 					found = true
 					if h.Domain != "proxy.example.test" || !slices.Equal(h.Accounts, wantAccounts) || !slices.Equal(h.Ports, []int{80, 443, 8080}) || !slices.Equal(h.Protocols, []string{"h3", "h2"}) {
 						t.Fatal("proxy_server account placeholders, domain, ports or protocols changed during adaptation")
+					}
+					if h.HideIP == nil || !*h.HideIP || h.HideVia == nil || *h.HideVia {
+						t.Fatal("proxy_server privacy options changed during adaptation")
 					}
 				}
 			}

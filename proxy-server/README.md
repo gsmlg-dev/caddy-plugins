@@ -42,6 +42,13 @@ for HTTP and CONNECT. Both paths dial checked public IP addresses directly
 and ignore proxy environment variables. Destination ports default to 80 and
 443. Use `ports 80 443 8443` to replace the list.
 
+The remote `proxy_server` defaults to `hide_via true` and `hide_ip true`.
+Ordinary HTTP requests omit the proxy's `Via` entry and the client IP.
+Set `hide_via false` to append `Via` in both directions or `hide_ip false`
+to send the peer IP in `Forwarded` and `X-Forwarded-For`. CONNECT payloads
+stay unchanged. See [HTTP privacy](../forwardproxy/#http-privacy) for the
+complete header policy and JSON settings.
+
 The `proxy-server` build registers `proxy_server`, `proxy_client` and `proxy_pac`.
 For a standalone `forward_proxy` directive, build the `forwardproxy` package.
 Existing `proxy_server` configurations continue to accept HTTP/1.1 when
