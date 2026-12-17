@@ -44,9 +44,22 @@ func routeCommand(ctx context.Context, args ...string) ([]byte, error) {
 	return out, nil
 }
 
+func (c *Client) prepareRoutes(endpoints []netip.Addr) error {
+	if !c.cfg.TUN.Configure {
+		return nil
+	}
+	undo, iface, err := pinEndpointRoutes(c.ctx, endpoints, c.cfg.EgressInterface)
+	if err != nil {
+		return err
+	}
+	c.undoRoutes = undo
+	c.cfg.EgressInterface = iface
+	return nil
+}
+
 // Only host routes created here are removed. Existing default routes remain
 // intact; VPN defaults use /1 routes on their exclusively owned TUN instead.
-func prepareRoutes(ctx context.Context, endpoints []netip.Addr, iface string) (func(), string, error) {
+func pinEndpointRoutes(ctx context.Context, endpoints []netip.Addr, iface string) (func(), string, error) {
 	var undo [][]string
 	cleanup := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

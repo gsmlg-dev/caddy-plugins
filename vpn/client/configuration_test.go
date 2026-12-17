@@ -2,7 +2,9 @@ package client
 
 import (
 	"context"
+	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gsmlg-dev/caddy-plugins/vpn/device"
@@ -70,5 +72,32 @@ func TestPendingIPOpenTimeoutDoesNotPromoteDirect(t *testing.T) {
 	c.recordTunnelDial("edge", &BeforeOpenError{Err: context.DeadlineExceeded})
 	if c.health["edge"].healthy || !c.health["edge"].checked {
 		t.Fatal("pre-Open transport failure was ignored")
+	}
+}
+
+func TestSplitTUNProtectsEveryEndpointAcrossReconnect(t *testing.T) {
+	cfg := device.Config{Configure: true, MTU: 1280, Addresses: []string{"192.0.2.2/24"}}
+	dev := &recordingTUN{addresses: cfg.Addresses}
+	c := &Client{
+		primary: "edge", ctx: t.Context(), device: dev, applied: cfg,
+		splitPeers: []netip.Addr{netip.MustParseAddr("203.0.113.42"), netip.MustParseAddr("2001:db8::2")},
+		cfg:        Config{TUN: &cfg, Outbounds: map[string]Remote{"edge": {Address: "203.0.113.42:443"}}},
+	}
+	info := protocol.Reply{Addresses: []string{"192.0.2.2/32"}, MTU: 1280, Routes: []string{"10.77.0.0/16"}}
+	if _, err := c.primaryTUN("edge", info); err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []string{"203.0.113.0/24", "2001:db8::2/128", "0.0.0.0/0", "::/0"} {
+		info.Routes = []string{route}
+		s := &tunSession{packetSession: &packetSession{info: info}}
+		if err := c.replacePrimary("edge", s); err == nil || !strings.Contains(err.Error(), "capture VPN endpoint") {
+			t.Fatalf("route %s: %v", route, err)
+		}
+		if len(c.applied.Routes) != 0 {
+			t.Fatalf("unsafe routes committed: %v", c.applied.Routes)
+		}
+	}
+	if err := c.checkTUNRoutes(device.Config{Configure: true, Addresses: []string{"203.0.113.1/24"}}); err == nil {
+		t.Fatal("accepted connected subnet containing an endpoint")
 	}
 }

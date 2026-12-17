@@ -155,7 +155,7 @@ func (c *Client) startTUN() error {
 	c.tunMu.Lock()
 	c.sessions[name] = s
 	c.tunMu.Unlock()
-	cfg, err := effectiveTUN(*c.cfg.TUN, s.Info(), c.cfg.Outbounds[name].Address)
+	cfg, err := c.primaryTUN(name, s.Info())
 	if err != nil {
 		return err
 	}

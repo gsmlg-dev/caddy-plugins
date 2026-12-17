@@ -1,8 +1,7 @@
 # VPN application for Caddy
 
 This plugin adds an authenticated VPN server and Go VPN client runtime to
-Caddy. This is an initial implementation; built-in system TUN setup targets
-Linux, and the platform/packet-routing limits are listed in [CLIENTS.md](CLIENTS.md).
+Caddy. Built-in TUN support covers Linux and [FreeBSD split tunnels](CLIENTS.md#freebsd-and-opnsense).
 A single binary can run either role or both roles. The Go client is also
 available as `cmd/caddy-vpn-client`; the independent Rust client lives in
 [`../rust/vpn-client`](../rust/vpn-client).
@@ -183,7 +182,7 @@ privileges.
 Use a different identity and assigned address for each device. For a pair of
 interfaces on the same subnet, the server's `device.addresses` and the client's
 `tun.addresses` can use a subnet prefix such as `/24`. The server's identity
-`addresses` still authorizes the individual client address as a `/32`. Linux
+`addresses` still authorizes the individual client address as a `/32`. Each OS
 installs the connected subnet route when it adds the interface address, so
 omit that prefix from the explicit route lists.
 
@@ -289,12 +288,12 @@ separately. No NAT or destination access is added.
 
 ## TUN and MTU
 
-The built-in OS backend uses Linux `/dev/net/tun`. `device.configure` optionally
-applies the explicit interface addresses, routes and DNS configuration. TUN
-creation and host networking changes occur during execution, never while merely
-validating Caddy configuration. The backend requires the corresponding Linux
-network privileges. Other platforms can embed the packet interface backed by
-their OS VPN API; they do not silently substitute a nonfunctional TUN.
+Set `device.configure` to apply interface addresses and routes. Linux uses
+`/dev/net/tun` and optionally configures DNS with `resolvectl`. FreeBSD uses
+a transient `tun(4)` clone and requires externally managed DNS. TUN creation
+and host networking changes require network privileges and occur only when
+Caddy runs. Validation opens no device. Other platforms can embed the packet
+interface backed by their OS VPN API.
 
 Native and H3 DATAGRAM transports use an initial QUIC UDP packet size of 1400
 and an inner MTU of at most 1280. IPv6 requires at least 1280. If a path cannot
@@ -346,8 +345,8 @@ test starts the built Caddy plugin, checks native QUIC/H3/H2 TCP and UDP traffic
 alongside an ordinary H3 site, then reloads the configuration while keeping an
 existing tunnel usable. Integration tests use
 an injected packet backend so they do not require root or alter the test host's
-network. A separate opt-in Linux test exercises the real TUN backend when run
-with the required privileges. The unprivileged integration results do not
+network. Separate [opt-in device tests](CLIENTS.md#verification) exercise real
+Linux and FreeBSD interfaces. The unprivileged integration results do not
 establish that host routes, DNS or forwarding work in a deployment environment.
 
 Primary protocol references: [QUIC](https://www.rfc-editor.org/rfc/rfc9000),

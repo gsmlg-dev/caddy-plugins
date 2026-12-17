@@ -58,7 +58,7 @@ assigned addresses, routes and DNS settings from the server. The examples use
 | `http_listen` | Optional numeric loopback address; supports CONNECT and ordinary forward HTTP |
 | `dns_listen` | Optional UDP and TCP DNS listener on the same loopback address |
 | `dns_upstream` / `dns_outbound` | Upstream DNS target and optional outbound override for the local DNS listener |
-| `tun` | Optional Linux device configuration; absence means proxy mode |
+| `tun` | Optional device configuration on Linux or on FreeBSD with the Go client. Omit for proxy mode. |
 | `direct_device` | Explicit packet backend for TUN `DIRECT`; see the routing requirements below |
 | `egress_interface` | Linux physical interface for direct sockets; inferred before installing configured TUN routes when absent |
 
@@ -195,9 +195,9 @@ That makes lifetime and queue ownership explicit; it does not yet pool many
 associations into a single connection. Native wire contexts support pooling
 without changing the protocol.
 
-## Linux TUN and routing
+## TUN and routing
 
-Built-in system TUN setup currently targets Linux, with `/dev/net/tun`,
+Both clients support Linux, with `/dev/net/tun`,
 `CAP_NET_ADMIN`, and `iproute2`. Interface-bound sockets may also require
 `CAP_NET_RAW`. Configured per-interface DNS uses `resolvectl` and needs a host
 running systemd-resolved. Omit interface DNS configuration or use operator-managed
@@ -205,7 +205,7 @@ setup on systems with a different resolver manager.
 
 For a point-to-point link, set the server's device address to `10.100.24.1/24`,
 its identity's assigned address to `10.100.24.17/32`, and the client's
-`tun.addresses` to `["10.100.24.17/24"]`. Linux installs the connected route
+`tun.addresses` to `["10.100.24.17/24"]`. The OS installs the connected route
 on both interfaces. Give the identity access to `10.100.24.1/32` without a
 port restriction if the client should be able to ping the gateway.
 
@@ -216,14 +216,14 @@ without IP options or extension headers. Both the local address and the
 session assignment must name the exact destination. This grants no access to
 other hosts on the subnet or to TCP or UDP listeners.
 
-Before installing configured TUN routes, clients resolve/pin VPN endpoints and
-preserve host routes to their physical gateway. Default VPN routes are split
+Before installing configured TUN routes, clients resolve and pin VPN endpoints.
+On Linux they preserve host routes to the physical gateway. Default VPN routes on Linux are split
 into two `/1` prefixes, preserving the existing physical default route. Only
 routes/interfaces created by this client are removed on shutdown. Partial setup
 failure rolls back owned resources. Names of already-owned interfaces are not
 silently reused.
 
-`DIRECT` from a SOCKS/HTTP input uses a normal socket bound to the physical
+On Linux, `DIRECT` from a SOCKS/HTTP input uses a socket bound to the physical
 interface when TUN routing is active. A full IP packet arriving from TUN needs
 an actual packet egress backend. For that case, configure `direct_device` and
 the corresponding host policy routing, forwarding, source validation and NAT
@@ -241,8 +241,53 @@ to provide another platform's VPN API. Rust separates its device adapter from
 packet routing as well. macOS utun, Windows Wintun, Android VpnService, iOS
 NetworkExtension, a graphical application, and a Clash-compatible REST API are
 not included in this first version. The local proxy paths are independent of
-the Linux TUN adapter. Clash-style routing does not mean complete Mihomo YAML,
+the TUN adapter. Clash-style routing does not mean complete Mihomo YAML,
 subscription, provider, or controller API compatibility.
+
+### FreeBSD and OPNsense
+
+The Go client, including Caddy's embedded client, uses FreeBSD `tun(4)`.
+Run with permission to create interfaces, open `/dev/tunN` and configure
+routes. The system needs `if_tuntap` with `TUNSTRANSIENT`, `/sbin/ifconfig`
+and `/sbin/route`.
+Choose an unused name and subnet. Caddy creates a fresh transient device,
+even with `configure: false`. Closing the device removes it.
+
+For a Linux gateway at `192.0.2.1/24`, authorize `192.0.2.2/32` on its
+`ip` identity and include `192.0.2.1/32` in `allowed_cidrs`. Use this
+client configuration with a trusted certificate for the VPN hostname.
+
+```json
+{
+  "outbounds": {
+    "cloud": {
+      "address": "vpn.example.com:443",
+      "server_name": "vpn.example.com",
+      "token_env": "CADDY_VPN_TOKEN",
+      "allow_ping_from": "192.0.2.1"
+    }
+  },
+  "default_outbound": "cloud",
+  "tun": {
+    "name": "caddyvpn0", "mtu": 1280,
+    "addresses": ["192.0.2.2/24"], "configure": true
+  }
+}
+```
+
+The address installs the connected `192.0.2.0/24` route. Omit that prefix
+from `routes`. Use additional, non-conflicting prefixes for remote networks.
+Automatic setup rejects default routes, `/1` routes and prefixes covering any
+resolved VPN endpoint, including routes offered on reconnect. Leave
+`egress_interface` unset. Manage DNS and firewall policy in FreeBSD or
+OPNsense and omit interface DNS on both sides. The Rust TUN backend remains
+Linux-only.
+
+Check `ifconfig caddyvpn0`, `route -n get 192.0.2.1` and `route -n get default`.
+Ping the gateway from FreeBSD, then ping `192.0.2.2` from Linux. For the
+second direction OPNsense also needs a firewall rule allowing ICMP Echo
+Requests on `caddyvpn0` from `192.0.2.1` to `192.0.2.2`. Caddy leaves PF
+unchanged. Omit `allow_ping_from` to deny unsolicited ping by default.
 
 ## Verification
 
@@ -272,6 +317,13 @@ sudo env VPN_PRIVILEGED_TUN=1 /tmp/vpn-device.test -test.run TestLinuxTUNLifecyc
 
 It creates a temporary interface, exchanges a real ICMP packet with the kernel,
 then verifies cleanup. It does not change global forwarding/NAT. Running the
-ordinary test suite without privileges skips this one test. CI contains this
-explicit privileged step. Performance, sustained production load, arbitrary
+ordinary test suite without privileges skips the privileged tests. CI also
+cross-compiles the FreeBSD client and tests. On an isolated FreeBSD host
+with a default route and the test subnets free, run the device suite as root.
+
+```sh
+VPN_PRIVILEGED_TUN=1 go test -count=1 -mod=readonly ./vpn/device ./vpn/client
+```
+
+Performance, sustained production load, arbitrary
 network MTUs, and real mobile/desktop VPN integration need separate validation.

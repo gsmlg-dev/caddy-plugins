@@ -74,6 +74,7 @@ type Client struct {
 	closed         bool
 	resources      []io.Closer
 	undoRoutes     func()
+	splitPeers     []netip.Addr
 	health         map[string]health
 	domains        map[netip.Addr]domainEntry
 	dnsTracker     dnsTracker
@@ -279,13 +280,8 @@ func (c *Client) Start(parent context.Context) error {
 			r.Address = net.JoinHostPort(ip.String(), port)
 			c.cfg.Outbounds[name] = r
 		}
-		if c.cfg.TUN.Configure {
-			undo, iface, err := prepareRoutes(c.ctx, endpoints, c.cfg.EgressInterface)
-			if err != nil {
-				return err
-			}
-			c.undoRoutes = undo
-			c.cfg.EgressInterface = iface
+		if err := c.prepareRoutes(endpoints); err != nil {
+			return err
 		}
 		if err := c.startTUN(); err != nil {
 			return err

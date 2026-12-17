@@ -1,22 +1,15 @@
-//go:build !linux
+//go:build !linux && !freebsd
 
 package client
 
 import (
-	"context"
 	"errors"
 	"net/netip"
-	"syscall"
 )
 
-func socketControl(iface string) func(string, string, syscall.RawConn) error {
-	if iface == "" {
-		return nil
+func (c *Client) prepareRoutes([]netip.Addr) error {
+	if c.cfg.TUN.Configure {
+		return errors.New("automatic TUN routing currently supports Linux and FreeBSD; configure a platform PacketConn adapter")
 	}
-	return func(string, string, syscall.RawConn) error {
-		return errors.New("egress_interface requires a platform socket adapter")
-	}
-}
-func prepareRoutes(context.Context, []netip.Addr, string) (func(), string, error) {
-	return nil, "", errors.New("automatic TUN routing currently supports Linux; configure a platform PacketConn adapter")
+	return nil
 }
