@@ -82,8 +82,8 @@ curl --noproxy '' --proxy http://127.0.0.1:3128 http://example.org/
 curl --noproxy '' --proxy http://127.0.0.1:3128 https://example.org/
 ```
 
-`proxy_client` accepts proxy traffic from loopback peers. Use a catch-all site
-address and `bind 127.0.0.1`; a site matching only Host `localhost` would miss
+`proxy_client` accepts proxy traffic from loopback peers by default. Use a catch-all site
+address and `bind 127.0.0.1`. A site matching only Host `localhost` would miss
 requests for other destinations. The listener accepts HTTP/1.1, including
 CONNECT. Supported upstream schemes are `h3://`, `h2://`, `https://` and
 `http://`. With an `https://` upstream, `protocol h3 h2` gives H3 up to two
@@ -117,6 +117,43 @@ For a fixed H3 upstream that accepts only CONNECT, add `tunnel_http` to
 `proxy_client`. Ordinary HTTP then travels inside an authenticated H3
 CONNECT stream to the origin's port. The relay reuses these connections
 per origin. The default sends ordinary HTTP requests natively over H3.
+
+## Trusted client networks
+
+To share the relay with approved LAN or VPN clients, bind it to the gateway's
+private address and set `trusted_clients` inside `proxy_client`. Replace the
+example address and networks with your own. Restrict the listener in the
+host firewall too.
+
+```caddyfile
+http://:3128 {
+	bind 10.20.0.1 fd42:4::1
+	proxy_client {
+		trusted_clients 10.20.0.0/24 10.77.0.0/24 fd42:4::/64
+		upstream https://proxy.example.com:443
+		protocol h3 h2
+		basic_auth {env.PROXY_USER} {env.PROXY_PASSWORD}
+	}
+}
+```
+
+The equivalent field in the JSON handler is
+`"trusted_clients": ["10.20.0.0/24", "10.77.0.0/24", "fd42:4::/64"]`.
+Use one nonempty list of network prefixes. Use `/32` or `/128` for a single
+host. The relay rejects `/0` and networks with host bits set.
+
+An explicit list **replaces** the loopback default. Include `127.0.0.0/8`
+and `::1/128` to keep local access and bind the corresponding addresses
+if needed. IPv4-mapped IPv6 addresses match their IPv4 equivalents.
+The relay checks the TCP peer and ignores forwarding headers for this
+decision. A denied proxy request receives 403 before any routing or dial.
+Ordinary site requests and `proxy_pac` need their own access controls.
+
+`basic_auth` authenticates the relay to its upstream. Every allowed peer
+can use that identity and, with `pac_routing` enabled, can reach destinations
+selected for direct access from the gateway. Restrict outbound access
+accordingly. An upstream rejection or connection failure never changes
+an upstream route to direct.
 
 ## PAC and routing
 

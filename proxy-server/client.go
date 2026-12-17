@@ -3,6 +3,7 @@ package proxyserver
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -25,14 +26,16 @@ func init() {
 	httpcaddyfile.RegisterDirectiveOrder("proxy_client", httpcaddyfile.Before, "respond")
 }
 
-// Client accepts HTTP/1.1 proxy requests from local applications. It multiplexes
-// requests to an h3:// upstream on a shared QUIC connection.
+// Client relays HTTP/1.1 proxy requests from trusted TCP peers.
 type Client struct {
 	Upstream   string `json:"upstream"`
 	Protocol   string `json:"protocol,omitempty"`
 	Username   string `json:"username,omitempty"`
 	Password   string `json:"password,omitempty"`
 	TunnelHTTP bool   `json:"tunnel_http,omitempty"`
+
+	// TrustedClients replaces the loopback-only default when specified.
+	TrustedClients []netip.Prefix `json:"trusted_clients,omitempty"`
 
 	PACRouting bool   `json:"pac_routing,omitempty"`
 	GFWList    string `json:"gfwlist,omitempty"`
@@ -60,6 +63,23 @@ func (c *Client) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 		case "basic_auth":
 			if !d.AllArgs(&c.Username, &c.Password) || c.Username == "" || c.Password == "" {
 				return d.Err("basic_auth requires a username and password")
+			}
+		case "trusted_clients":
+			if c.TrustedClients != nil {
+				return d.Err("trusted_clients may only be specified once")
+			}
+			for d.NextArg() {
+				prefix, err := netip.ParsePrefix(d.Val())
+				if err != nil {
+					return d.Errf("invalid trusted_clients CIDR %q: %v", d.Val(), err)
+				}
+				c.TrustedClients = append(c.TrustedClients, prefix)
+			}
+			if len(c.TrustedClients) == 0 {
+				return d.ArgErr()
+			}
+			if err := c.normalizeTrustedClients(); err != nil {
+				return d.Err(err.Error())
 			}
 		case "protocol":
 			args := d.RemainingArgs()
@@ -131,7 +151,30 @@ func (c *Client) upstreamConfig() (*proxy.Config, error) {
 	return cfg, nil
 }
 
+func (c *Client) normalizeTrustedClients() error {
+	if c.TrustedClients != nil && len(c.TrustedClients) == 0 {
+		return errors.New("trusted_clients requires at least one CIDR")
+	}
+	for i, prefix := range c.TrustedClients {
+		// Match the unmapped TCP peer without broadening a mapped IPv4 network.
+		if prefix.Addr().Is4In6() {
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
+		if !prefix.IsValid() || prefix.Bits() == 0 {
+			return fmt.Errorf("trusted_clients entry %d requires a CIDR with a nonzero prefix length", i+1)
+		}
+		if prefix != prefix.Masked() {
+			return fmt.Errorf("trusted_clients CIDR %s has host bits set", prefix)
+		}
+		c.TrustedClients[i] = prefix
+	}
+	return nil
+}
+
 func (c *Client) Provision(ctx caddy.Context) error {
+	if err := c.normalizeTrustedClients(); err != nil {
+		return err
+	}
 	cfg, err := c.upstreamConfig()
 	if err != nil {
 		return err
@@ -154,12 +197,28 @@ func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 	if r.Method != http.MethodConnect && !r.URL.IsAbs() {
 		return next.ServeHTTP(w, r)
 	}
-	peer, err := netip.ParseAddrPort(r.RemoteAddr)
-	if err != nil || !peer.Addr().Unmap().IsLoopback() {
-		return caddyhttp.Error(http.StatusForbidden, errors.New("proxy_client requires a loopback peer"))
+	if !c.trustedPeer(r.RemoteAddr) {
+		return caddyhttp.Error(http.StatusForbidden, errors.New("proxy_client does not trust this peer"))
 	}
 	c.relay.ServeHTTP(w, r)
 	return nil
+}
+
+func (c *Client) trustedPeer(remoteAddr string) bool {
+	peer, err := netip.ParseAddrPort(remoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := peer.Addr().Unmap().WithZone("")
+	if c.TrustedClients == nil {
+		return ip.IsLoopback()
+	}
+	for _, prefix := range c.TrustedClients {
+		if prefix.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) Cleanup() error {

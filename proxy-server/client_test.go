@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +26,7 @@ func TestProxyClientAdapterPreservesPlaceholders(t *testing.T) {
 	bind 127.0.0.1
 	proxy_client {
 		upstream h3://proxy.example.test:443
+		trusted_clients 192.0.2.0/24 2001:db8:4::/64
 		basic_auth relay {env.RELAY_TEST_PASSWORD}
 		tunnel_http
 		pac_routing
@@ -56,8 +59,12 @@ func TestProxyClientAdapterPreservesPlaceholders(t *testing.T) {
 		for _, route := range s.Routes {
 			for _, h := range route.Handle {
 				if h.Handler == "proxy_client" {
-					want := Client{Upstream: "h3://proxy.example.test:443", Username: "relay", Password: "{env.RELAY_TEST_PASSWORD}", TunnelHTTP: true, PACRouting: true, GFWList: "list.txt", Domains: "custom.txt", NoProxy: "direct.txt"}
-					if h.Client != want {
+					want := Client{
+						Upstream: "h3://proxy.example.test:443", Username: "relay", Password: "{env.RELAY_TEST_PASSWORD}",
+						TrustedClients: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("2001:db8:4::/64")},
+						TunnelHTTP:     true, PACRouting: true, GFWList: "list.txt", Domains: "custom.txt", NoProxy: "direct.txt",
+					}
+					if !reflect.DeepEqual(h.Client, want) {
 						t.Error("proxy_client fields changed during Caddyfile adaptation")
 					}
 					return
