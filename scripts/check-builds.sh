@@ -5,6 +5,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 module_path="github.com/gsmlg-dev/caddy-plugins"
+plugin_version="${1:-}"
 caddy_version="$(go list -m -f '{{.Version}}' github.com/caddyserver/caddy/v2)"
 xcaddy_bin="${XCADDY_BIN:-xcaddy}"
 mkdir -p "$repo_root/bin"
@@ -30,10 +31,21 @@ for plugin_index in "${!plugin_paths[@]}" all; do
     plugin_path="${plugin_paths[$plugin_index]}"
   fi
   output="$repo_root/bin/caddy-${plugin_path//\//-}"
-  "$xcaddy_bin" build "$caddy_version" \
-    --output "$output" \
-    --with "$module_path/$plugin_path" \
-    --replace "$module_path=$repo_root"
+  if [[ -n "$plugin_version" ]]; then
+    # A local replacement can report the previous tag in Caddy's module list.
+    plugin_args=(--with "$module_path/$plugin_path@$plugin_version")
+  else
+    plugin_args=(--with "$module_path/$plugin_path" --replace "$module_path=$repo_root")
+  fi
+  "$xcaddy_bin" build "$caddy_version" --output "$output" "${plugin_args[@]}"
+
+  if [[ -n "$plugin_version" ]]; then
+    "$output" list-modules --skip-standard --packages --versions |
+      awk -v pkg="$module_path" -v ver="$plugin_version" '
+        $3 == pkg { found = 1; if ($2 != ver || NF != 3) bad = 1 }
+        END { exit (!found || bad) }
+      ' || { echo "$output must use $module_path@$plugin_version without a replacement" >&2; exit 1; }
+  fi
 
   module_list="$output.modules"
   "$output" list-modules > "$module_list"

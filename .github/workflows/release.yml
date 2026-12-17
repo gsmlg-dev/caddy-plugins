@@ -60,6 +60,14 @@ jobs:
         run: go install github.com/caddyserver/xcaddy/cmd/xcaddy@v0.4.7
       - name: Build plugins separately and together
         run: ./scripts/check-builds.sh
+      - name: Publish the Go module tag
+        run: |
+          if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
+            git tag "$TAG" HEAD
+          fi
+          git push origin "refs/tags/$TAG"
+      - name: Build and verify release binaries from the published module
+        run: ./scripts/check-builds.sh "$TAG"
       - name: Package verified binaries and module lists
         run: |
           mkdir -p dist
@@ -68,12 +76,6 @@ jobs:
             binary=${name%.modules}
             tar -czf "dist/$binary-$TAG-linux-amd64.tar.gz" -C bin "$binary" "$name"
           done
-      - name: Publish the Go module tag
-        run: |
-          if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
-            git tag "$TAG" HEAD
-          fi
-          git push origin "refs/tags/$TAG"
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
