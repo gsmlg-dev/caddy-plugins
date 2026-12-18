@@ -10,8 +10,8 @@ use std::{
     },
 };
 
-type H3Request = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
-type H3Stream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+pub(super) type H3Request = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+pub(super) type H3Stream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 type Associations = Arc<Mutex<HashMap<u64, mpsc::Sender<Bytes>>>>;
 
 pub struct H3 {
@@ -218,36 +218,46 @@ impl Remote for H3 {
     }
     async fn tcp(&self, target: &str) -> Result<Stream> {
         let (stream, response) = self.request("tcp", target, None).await?;
-        let mut body = TcpResponse::new(&response)?;
-        let (mut send, mut receive) = stream.split();
-        let (local, bridge) = tokio::io::duplex(65536);
-        let (mut read, mut write) = tokio::io::split(bridge);
-        let task = tokio::spawn(async move {
-            let up = async {
-                let mut b = vec![0; 16384];
-                loop {
-                    let n = read.read(&mut b).await?;
-                    if n == 0 {
-                        send.finish().await?;
-                        break;
-                    }
-                    send.send_data(Bytes::copy_from_slice(&b[..n])).await?;
-                }
-                Ok::<_, anyhow::Error>(())
-            };
-            let down = async {
-                while let Some(mut chunk) = receive.recv_data().await? {
-                    let bytes = chunk.copy_to_bytes(chunk.remaining());
-                    body.push(&mut write, &bytes).await?;
-                }
-                body.finish(&mut write).await
-            };
-            tokio::try_join!(up, down)?;
-            Ok(())
-        });
-        Ok(Box::new(ManagedStream::new(local, task)))
+        let body = TcpResponse::new(&response)?;
+        Ok(bridge_h3(stream, body, ()))
     }
 }
+
+pub(super) fn bridge_h3(
+    stream: H3Stream,
+    mut body: TcpResponse,
+    guard: impl Send + 'static,
+) -> Stream {
+    let (mut send, mut receive) = stream.split();
+    let (local, bridge) = tokio::io::duplex(65536);
+    let (mut read, mut write) = tokio::io::split(bridge);
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        let up = async {
+            let mut b = vec![0; 16384];
+            loop {
+                let n = read.read(&mut b).await?;
+                if n == 0 {
+                    send.finish().await?;
+                    break;
+                }
+                send.send_data(Bytes::copy_from_slice(&b[..n])).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let down = async {
+            while let Some(mut chunk) = receive.recv_data().await? {
+                let bytes = chunk.copy_to_bytes(chunk.remaining());
+                body.push(&mut write, &bytes).await?;
+            }
+            body.finish(&mut write).await
+        };
+        tokio::try_join!(up, down)?;
+        Ok(())
+    });
+    Box::new(ManagedStream::new(local, task))
+}
+
 impl Drop for H3 {
     fn drop(&mut self) {
         for task in &self.tasks {
@@ -452,39 +462,49 @@ impl Remote for H2 {
         self.packet("udp", target, None).await
     }
     async fn tcp(&self, target: &str) -> Result<Stream> {
-        let (mut send, response) = self.request("tcp", target, None).await?;
-        let mut body = TcpResponse::new(&response)?;
-        let mut receive = response.into_body();
-        let (local, bridge) = tokio::io::duplex(65536);
-        let (mut read, mut write) = tokio::io::split(bridge);
-        let task = tokio::spawn(async move {
-            let up = async {
-                let mut b = vec![0; 16384];
-                loop {
-                    let n = read.read(&mut b).await?;
-                    if n == 0 {
-                        send.send_data(Bytes::new(), true)?;
-                        break;
-                    }
-                    send_h2(&mut send, Bytes::copy_from_slice(&b[..n])).await?;
-                }
-                Ok::<_, anyhow::Error>(())
-            };
-            let down = async {
-                while let Some(data) = receive.data().await {
-                    let data = data?;
-                    let n = data.len();
-                    body.push(&mut write, &data).await?;
-                    receive.flow_control().release_capacity(n)?;
-                }
-                body.finish(&mut write).await
-            };
-            tokio::try_join!(up, down)?;
-            Ok(())
-        });
-        Ok(Box::new(ManagedStream::new(local, task)))
+        let (send, response) = self.request("tcp", target, None).await?;
+        let body = TcpResponse::new(&response)?;
+        Ok(bridge_h2(send, response.into_body(), body, ()))
     }
 }
+
+pub(super) fn bridge_h2(
+    mut send: h2::SendStream<Bytes>,
+    mut receive: h2::RecvStream,
+    mut body: TcpResponse,
+    guard: impl Send + 'static,
+) -> Stream {
+    let (local, bridge) = tokio::io::duplex(65536);
+    let (mut read, mut write) = tokio::io::split(bridge);
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        let up = async {
+            let mut b = vec![0; 16384];
+            loop {
+                let n = read.read(&mut b).await?;
+                if n == 0 {
+                    send.send_data(Bytes::new(), true)?;
+                    break;
+                }
+                send_h2(&mut send, Bytes::copy_from_slice(&b[..n])).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let down = async {
+            while let Some(data) = receive.data().await {
+                let data = data?;
+                let n = data.len();
+                body.push(&mut write, &data).await?;
+                receive.flow_control().release_capacity(n)?;
+            }
+            body.finish(&mut write).await
+        };
+        tokio::try_join!(up, down)?;
+        Ok(())
+    });
+    Box::new(ManagedStream::new(local, task))
+}
+
 impl Drop for H2 {
     fn drop(&mut self) {
         self.driver.abort();
@@ -548,8 +568,15 @@ fn request(config: &Outbound, mode: &str, target: &str) -> Result<::http::Reques
 
 // A logical FIN closes only the downstream side of the bridge. Keep the
 // HTTP request open until the user has finished uploading.
-struct TcpResponse {
-    framed: bool,
+#[derive(PartialEq, Eq)]
+enum Framing {
+    Raw,
+    Length16,
+    Chunked,
+}
+
+pub(super) struct TcpResponse {
+    framing: Framing,
     buffer: BytesMut,
     fin: bool,
 }
@@ -558,20 +585,32 @@ impl TcpResponse {
         if response.status() != ::http::StatusCode::OK {
             bail!("VPN rejected TCP POST: HTTP {}", response.status());
         }
-        let framed = match response.headers().get("x-vpn-tcp-framing") {
-            Some(value) if value == "length16" => true,
-            None => false,
+        let framing = match response.headers().get("x-vpn-tcp-framing") {
+            Some(value) if value == "length16" => Framing::Length16,
+            None => Framing::Raw,
             _ => bail!("unsupported TCP response framing"),
         };
-        Ok(Self {
-            framed,
-            buffer: BytesMut::new(),
-            fin: false,
+        Ok(Self::with_framing(framing))
+    }
+
+    pub(super) fn proxy(chunked: bool) -> Self {
+        Self::with_framing(if chunked {
+            Framing::Chunked
+        } else {
+            Framing::Raw
         })
     }
 
+    fn with_framing(framing: Framing) -> Self {
+        Self {
+            framing,
+            buffer: BytesMut::new(),
+            fin: false,
+        }
+    }
+
     async fn push(&mut self, dst: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()> {
-        if !self.framed {
+        if self.framing == Framing::Raw {
             dst.write_all(data).await?;
             return Ok(());
         }
@@ -580,26 +619,55 @@ impl TcpResponse {
             if self.fin {
                 bail!("TCP response data after FIN");
             }
-            if self.buffer.len() < 2 {
+            let (header, n, trailer) = if self.framing == Framing::Chunked {
+                // Caddy's H2 CONNECT framing uses Go's chunked writer. Its
+                // zero chunk is a logical FIN with no final trailer section.
+                let Some(end) = self.buffer.windows(2).position(|w| w == b"\r\n") else {
+                    if self.buffer.len() > 16
+                        && !(self.buffer.len() == 17 && self.buffer[16] == b'\r')
+                    {
+                        bail!("oversized proxy chunk header");
+                    }
+                    break;
+                };
+                if end == 0 || end > 16 || !self.buffer[..end].iter().all(u8::is_ascii_hexdigit) {
+                    bail!("invalid proxy chunk header");
+                }
+                let n = usize::from_str_radix(std::str::from_utf8(&self.buffer[..end])?, 16)?;
+                if n > 1024 * 1024 {
+                    bail!("oversized proxy response chunk");
+                }
+                (end + 2, n, if n == 0 { 0 } else { 2 })
+            } else {
+                if self.buffer.len() < 2 {
+                    break;
+                }
+                (
+                    2,
+                    u16::from_be_bytes([self.buffer[0], self.buffer[1]]) as usize,
+                    0,
+                )
+            };
+            if self.buffer.len() < header + n + trailer {
                 break;
             }
-            let n = u16::from_be_bytes([self.buffer[0], self.buffer[1]]) as usize;
-            if self.buffer.len() < n + 2 {
-                break;
-            }
-            self.buffer.advance(2);
+            self.buffer.advance(header);
             if n == 0 {
                 self.fin = true;
                 dst.shutdown().await?;
             } else {
+                if trailer != 0 && &self.buffer[n..n + 2] != b"\r\n" {
+                    bail!("invalid proxy chunk terminator");
+                }
                 dst.write_all(&self.buffer.split_to(n)).await?;
+                self.buffer.advance(trailer);
             }
         }
         Ok(())
     }
 
     async fn finish(&self, dst: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
-        if self.framed && !self.fin {
+        if self.framing != Framing::Raw && !self.fin {
             bail!("truncated TCP response");
         }
         if !self.fin {
@@ -802,6 +870,40 @@ mod tests {
         let mut truncated = TcpResponse::new(&response).unwrap();
         truncated.push(&mut input, b"\x00\x02a").await.unwrap();
         assert!(truncated.finish(&mut input).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn proxy_chunks_handle_fragmentation_and_require_a_clean_fin() {
+        let mut body = TcpResponse::proxy(true);
+        let mut dst = Vec::new();
+        for byte in b"0000000000000003\r\nabc\r\n2\r\nde\r\n0\r\n" {
+            body.push(&mut dst, &[*byte]).await.unwrap();
+        }
+        body.finish(&mut dst).await.unwrap();
+        assert_eq!(dst, b"abcde");
+        assert!(body.push(&mut dst, b"x").await.is_err());
+
+        for bad in [
+            "g\r\n",
+            "\r\n",
+            "1\r\na--",
+            "100001\r\n",
+            "00000000000000000",
+            "0\r\nx",
+        ] {
+            assert!(
+                TcpResponse::proxy(true)
+                    .push(&mut dst, bad.as_bytes())
+                    .await
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+        for short in ["2\r\na", "1\r\na\r\n", "0\r"] {
+            let mut body = TcpResponse::proxy(true);
+            body.push(&mut dst, short.as_bytes()).await.unwrap();
+            assert!(body.finish(&mut dst).await.is_err(), "{short:?}");
+        }
     }
 
     #[tokio::test]

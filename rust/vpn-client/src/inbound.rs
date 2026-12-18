@@ -1,4 +1,8 @@
-use crate::{engine::Engine, transport::TaskGuard};
+use crate::{
+    engine::Engine,
+    forward_proxy::{ConnectError, Failure, ForwardProxy},
+    transport::{Stream, TaskGuard},
+};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use std::{
@@ -16,19 +20,78 @@ use tokio::{
 
 const MAX_CONNECTIONS: usize = 1024;
 
-pub async fn socks(engine: Arc<Engine>, listener: TcpListener) -> Result<()> {
+/// The VPN engine can route TCP and UDP. A forward proxy is an independent,
+/// TCP-only choice with its own TLS endpoint and proxy credentials.
+#[derive(Clone)]
+pub enum ProxyOutbound {
+    Vpn(Arc<Engine>),
+    Forward(Arc<ForwardProxy>),
+}
+
+impl From<Arc<Engine>> for ProxyOutbound {
+    fn from(engine: Arc<Engine>) -> Self {
+        Self::Vpn(engine)
+    }
+}
+impl From<Arc<ForwardProxy>> for ProxyOutbound {
+    fn from(proxy: Arc<ForwardProxy>) -> Self {
+        Self::Forward(proxy)
+    }
+}
+
+impl ProxyOutbound {
+    pub fn supports_udp(&self) -> bool {
+        matches!(self, Self::Vpn(_))
+    }
+
+    async fn tcp(&self, target: &str, peer: SocketAddr, inbound: &str) -> Result<Stream> {
+        match self {
+            Self::Vpn(engine) => {
+                let mut meta = engine.metadata(target, "tcp", inbound)?;
+                meta.src_ip = peer.ip().to_string();
+                meta.src_port = peer.port();
+                engine.tcp(&meta, target).await
+            }
+            Self::Forward(proxy) => Ok(proxy.connect(target).await?.stream),
+        }
+    }
+}
+
+pub async fn socks(outbound: impl Into<ProxyOutbound>, listener: TcpListener) -> Result<()> {
+    listen(outbound.into(), listener, socks_connection).await
+}
+
+pub async fn http_proxy(outbound: impl Into<ProxyOutbound>, listener: TcpListener) -> Result<()> {
+    listen(outbound.into(), listener, http_connection).await
+}
+
+async fn listen<F, Fut>(outbound: ProxyOutbound, listener: TcpListener, handle: F) -> Result<()>
+where
+    F: Fn(ProxyOutbound, TcpStream, SocketAddr) -> Fut,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
     let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
-            accepted=listener.accept()=>{let(stream,peer)=accepted?;let Ok(permit)=limit.clone().try_acquire_owned()else{continue};let e=engine.clone();tasks.spawn(async move{let _permit=permit;if let Err(error)=socks_connection(e,stream,peer).await{tracing::debug!(%error,%peer,"SOCKS connection ended");}});},
-            _=tasks.join_next(),if !tasks.is_empty()=>{},
+            accepted = listener.accept() => {
+                let (stream, peer) = accepted?;
+                let Ok(permit) = limit.clone().try_acquire_owned() else { continue };
+                let connection = handle(outbound.clone(), stream, peer);
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    if let Err(error) = connection.await {
+                        tracing::debug!(%error, %peer, "local proxy connection ended");
+                    }
+                });
+            },
+            _ = tasks.join_next(), if !tasks.is_empty() => {},
         }
     }
 }
 
 async fn socks_connection(
-    engine: Arc<Engine>,
+    outbound: ProxyOutbound,
     mut stream: TcpStream,
     peer: SocketAddr,
 ) -> Result<()> {
@@ -56,12 +119,9 @@ async fn socks_connection(
         Ok::<_, anyhow::Error>((command, target))
     })
     .await??;
-    match command {
-        1 => {
-            let mut meta = engine.metadata(&target, "tcp", "socks")?;
-            meta.src_ip = peer.ip().to_string();
-            meta.src_port = peer.port();
-            let mut remote = match engine.tcp(&meta, &target).await {
+    match (command, outbound) {
+        (1, outbound) => {
+            let mut remote = match outbound.tcp(&target, peer, "socks").await {
                 Ok(r) => r,
                 Err(error) => {
                     stream.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
@@ -71,7 +131,7 @@ async fn socks_connection(
             stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
             tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
         }
-        3 => socks_udp(engine, stream, peer, &target).await?,
+        (3, ProxyOutbound::Vpn(engine)) => socks_udp(engine, stream, peer, &target).await?,
         _ => {
             stream.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
             bail!("SOCKS command unsupported");
@@ -178,19 +238,8 @@ fn socks_address(target: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub async fn http_proxy(engine: Arc<Engine>, listener: TcpListener) -> Result<()> {
-    let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let mut tasks = JoinSet::new();
-    loop {
-        tokio::select! {
-            accepted=listener.accept()=>{let(stream,peer)=accepted?;let Ok(permit)=limit.clone().try_acquire_owned()else{continue};let e=engine.clone();tasks.spawn(async move{let _permit=permit;if let Err(error)=http_connection(e,stream,peer).await{tracing::debug!(%error,%peer,"HTTP proxy connection ended");}});},
-            _=tasks.join_next(),if !tasks.is_empty()=>{},
-        }
-    }
-}
-
 async fn http_connection(
-    engine: Arc<Engine>,
+    outbound: ProxyOutbound,
     mut stream: TcpStream,
     peer: SocketAddr,
 ) -> Result<()> {
@@ -231,50 +280,40 @@ async fn http_connection(
             target.authority,
         )
         .into_bytes();
-        for header in request.headers.iter() {
-            if [
-                "host",
-                "proxy-authorization",
-                "proxy-connection",
-                "connection",
-            ]
-            .iter()
-            .any(|n| header.name.eq_ignore_ascii_case(n))
-            {
-                continue;
-            }
-            out.extend_from_slice(header.name.as_bytes());
-            out.extend_from_slice(b": ");
-            out.extend_from_slice(header.value);
-            out.extend_from_slice(b"\r\n");
-        }
-        out.extend_from_slice(b"Connection: close\r\n\r\n");
-        (target.address, Some(out))
+        let body = plain::headers(request.headers, &mut out)?;
+        (target.address, Some((out, body)))
     };
-    let mut meta = engine.metadata(&target, "tcp", "http")?;
-    meta.src_ip = peer.ip().to_string();
-    meta.src_port = peer.port();
-    let mut remote = match engine.tcp(&meta, &target).await {
+    let mut remote = match outbound.tcp(&target, peer, "http").await {
         Ok(v) => v,
         Err(error) => {
+            // Upstream credentials belong to the host. Do not challenge
+            // the local application for them or forward peer response bodies.
+            let status = match error.downcast_ref::<ConnectError>().map(|e| e.kind) {
+                Some(Failure::Rejected(http::StatusCode::FORBIDDEN)) => "403 Forbidden",
+                Some(Failure::InvalidTarget) => "400 Bad Request",
+                _ => "502 Bad Gateway",
+            };
             stream
                 .write_all(
-                    b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                        .as_bytes(),
                 )
                 .await?;
             return Err(error);
         }
     };
-    if let Some(head) = forward {
+    if let Some((head, body)) = forward {
         remote.write_all(&head).await?;
-    } else {
-        stream
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
+        return plain::relay(stream, remote, body).await;
     }
+    stream
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await?;
     tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
     Ok(())
 }
+
+mod plain;
 
 #[cfg(test)]
 mod tests {

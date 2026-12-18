@@ -78,7 +78,7 @@ jobs:
         run: cargo test --locked --manifest-path rust/Cargo.toml --workspace
       - name: Build both clients
         run: |
-          cargo build --locked --manifest-path rust/Cargo.toml -p gsmlg-vpn-client
+          cargo build --locked --manifest-path rust/Cargo.toml -p gsmlg-vpn-client --bins --example forward_proxy
           go build -mod=readonly -o bin/caddy-vpn-client ./cmd/caddy-vpn-client
       - name: Cross-compile the FreeBSD VPN client and TUN tests
         env:
@@ -89,7 +89,10 @@ jobs:
           go build -mod=readonly -o "$RUNNER_TEMP/caddy-vpn-client" ./cmd/caddy-vpn-client
           go test -mod=readonly -c -o "$RUNNER_TEMP/" ./vpn/client ./vpn/device
       - name: Go and Rust transport interoperability
-        run: VPN_RUST_CLIENT="$PWD/rust/target/debug/gsmlg-vpn" go test -mod=readonly -race -count=1 -v ./vpn/integration
+        env:
+          VPN_RUST_CLIENT: ${{ github.workspace }}/rust/target/debug/gsmlg-vpn
+          FORWARD_PROXY_RUST: ${{ github.workspace }}/rust/target/debug/examples/forward_proxy
+        run: go test -mod=readonly -race -count=1 -v ./vpn/integration ./forwardproxy/handler
       - name: Linux TUN lifecycle and kernel packet exchange
         run: |
           go test -mod=readonly -c -o /tmp/vpn-device.test ./vpn/device

@@ -10,6 +10,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::mpsc,
 };
+pub mod forward_proxy;
 pub mod http;
 pub mod native;
 mod settings;
@@ -295,10 +296,14 @@ fn security_failure(error: &anyhow::Error) -> bool {
 }
 
 pub fn tls(config: &Outbound, alpn: &[u8]) -> Result<rustls::ClientConfig> {
+    tls_with_ca(&config.ca_file, alpn)
+}
+
+fn tls_with_ca(ca_file: &str, alpn: &[u8]) -> Result<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if !config.ca_file.is_empty() {
-        let bytes = std::fs::read(&config.ca_file).context("read custom CA file")?;
+    if !ca_file.is_empty() {
+        let bytes = std::fs::read(ca_file).context("read custom CA file")?;
         let mut input = &bytes[..];
         let mut certs = rustls_pemfile::certs(&mut input);
         let mut count = 0;

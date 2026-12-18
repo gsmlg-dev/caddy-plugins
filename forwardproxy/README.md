@@ -3,7 +3,8 @@
 This package registers `http.handlers.forward_proxy` and the `forward_proxy`
 Caddyfile directive. It handles ordinary HTTP requests and TCP CONNECT tunnels.
 A separate [local Caddy client](../proxy-server/) can prefer HTTP/3 over QUIC
-and fall back to HTTP/2 over TLS.
+and fall back to HTTP/2 over TLS. The [embedded Rust client](../rust/README.md#embedding-an-https-forward-proxy)
+also supports this transport order for local HTTP and SOCKS5 TCP listeners.
 
 ## Build and configure
 

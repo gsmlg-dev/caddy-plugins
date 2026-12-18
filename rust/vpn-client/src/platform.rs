@@ -18,6 +18,14 @@ pub(crate) async fn tcp_with_dialer(
     dialer: &Dialer,
 ) -> Result<TcpStream> {
     let addresses = resolve_with_dialer(target, dns, interface, dialer).await?;
+    tcp_addresses(addresses, interface, dialer).await
+}
+
+pub(crate) async fn tcp_addresses(
+    addresses: Vec<SocketAddr>,
+    interface: &str,
+    dialer: &Dialer,
+) -> Result<TcpStream> {
     let mut last = None;
     for address in addresses {
         let socket = if address.is_ipv4() {

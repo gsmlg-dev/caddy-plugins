@@ -84,6 +84,63 @@ lower-level `tun::route` keeps its on-demand reconnect behavior. A change to
 effective addresses, routes or DNS must pass `PacketDevice::reconfigure`
 before any packet reaches the replacement. Its default rejects changes.
 
+## Embedding an HTTPS forward proxy
+
+Use `gsmlg_vpn_client::forward_proxy::ForwardProxy` for the separate
+[Caddy forward proxy](../forwardproxy/). It needs a proxy address, a TLS
+server name and its own Basic credentials. The local listeners accept either
+an `Arc<ForwardProxy>` or an `Arc<Engine>`. A VPN token, TUN interface and
+VPN association are unnecessary for the forward proxy.
+
+```rust,ignore
+use gsmlg_vpn_client::{forward_proxy::{Config, ForwardProxy}, inbound};
+use std::sync::Arc;
+
+let mut config = Config::new(address, server_name, username, password);
+config.ca_file = ca_path; // Optional PEM roots in addition to public roots.
+let proxy = Arc::new(ForwardProxy::new(config, dialer)?);
+let mut outcomes = proxy.subscribe();
+tokio::try_join!(
+    inbound::http_proxy(proxy.clone(), http_listener),
+    inbound::socks(proxy, socks_listener),
+)?;
+```
+
+For an individual tunnel use `proxy.connect("example.org:443").await`. The
+returned `Tunnel` includes the bidirectional stream and a `Selection` with
+the negotiated transport and optional fallback reason. Drop the future to
+cancel setup or the stream to cancel an active tunnel. A write shutdown
+allows the peer to finish sending. Dropping a listener future cancels its
+connections. After stopping the listeners and dropping active tunnels,
+await `proxy.close()` before runtime shutdown to send the QUIC close.
+Use `subscribe()` to observe completed attempts from either
+listener, including typed `ConnectError` failures, without logging credentials.
+
+- Standard CONNECT uses HTTP/3 first. Only pre-request transport unavailability
+  or timeout permits HTTP/2 over TLS. The H3 handshake deadline defaults to
+  two seconds. Both sockets use the supplied `Dialer`. Certificate, name,
+  protection and protocol errors are terminal. Submitted requests are never
+  retried. HTTP/1.1 and direct connections are excluded as upstream options.
+- Basic credentials go only on the proxy CONNECT. A local HTTP request uses
+  one tunnel with an origin-form path. The relay removes proxy and hop-by-hop
+  headers, keeps origin authorization and closes after one response. HTTPS
+  CONNECT and SOCKS5 CONNECT carry opaque TCP streams.
+- Upstream 403 gives local HTTP 403. A 407 gives local 502 and
+  `Failure::Rejected(407)` in the host's event stream. The local client
+  never receives the proxy challenge. `ProxyOutbound::supports_udp()` is
+  false for this backend. SOCKS5 UDP ASSOCIATE gets code 7 before any relay
+  is bound.
+
+With `PROXY_USER` and `PROXY_PASSWORD` supplied through the environment,
+run the [example](vpn-client/examples/forward_proxy.rs) from this directory.
+It prints the HTTP and SOCKS5 loopback addresses in that order. An optional
+third argument supplies a PEM file. Set `PROXY_H3_TIMEOUT_MS` to adjust the
+H3 handshake deadline. Press Ctrl-C to stop both listeners.
+
+```sh
+cargo run --locked -p gsmlg-vpn-client --example forward_proxy -- 192.0.2.10:443 proxy.example.org
+```
+
 ## Rules, groups and DNS
 
 Supported matchers are `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `SRC-IP-CIDR`, `DST-PORT`, `NETWORK`, `INBOUND`, `RULE-SET`, and `MATCH`. Rules are evaluated in order. `direct` and `reject` are reserved case-insensitive actions; named outbounds retain case. Rule sets contain matchers only. Cycles, excessive nesting, invalid domains and malformed port lists are rejected during validation.
@@ -133,6 +190,8 @@ The test suite includes shared Go/Rust rule and wire fixtures, byte-exact IPv4/I
 ```sh
 cd ..
 VPN_RUST_CLIENT="$PWD/rust/target/debug/gsmlg-vpn" go test -race -count=1 -run TestRustTransports -v ./vpn/integration
+cargo build --locked --manifest-path rust/Cargo.toml -p gsmlg-vpn-client --example forward_proxy
+FORWARD_PROXY_RUST="$PWD/rust/target/debug/examples/forward_proxy" go test -race -count=1 -run TestRustForwardProxy -v ./forwardproxy/handler
 ```
 
 Kernel TUN setup and administrator firewall/NAT behavior require a privileged host test. The in-memory device tests exercise the actual packet router without pretending to validate host routing or network privileges.
