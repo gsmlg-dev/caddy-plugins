@@ -155,6 +155,46 @@ selected for direct access from the gateway. Restrict outbound access
 accordingly. An upstream rejection or connection failure never changes
 an upstream route to direct.
 
+## Destination policy
+
+Use these optional settings inside `proxy_client` to restrict what trusted
+clients can reach. They apply with or without `pac_routing`.
+
+```caddyfile
+allowed_http_ports 80 8000-8100
+allowed_connect_ports 443
+denied_destination_cidrs 127.0.0.0/8 ::1/128
+```
+
+The same settings in a JSON handler use arrays of strings.
+
+```json
+{
+  "handler": "proxy_client",
+  "upstream": "https://proxy.example.com",
+  "allowed_http_ports": ["80", "8000-8100"],
+  "allowed_connect_ports": ["443"],
+  "denied_destination_cidrs": ["127.0.0.0/8", "::1/128"]
+}
+```
+
+Each list may appear once and must contain at least one entry. Omit a list
+to leave that restriction disabled. Ports are decimal numbers from 1 to
+65535 or inclusive ranges. An HTTP URL without a port uses 80. CONNECT
+requires an explicit port. The HTTP list also covers `tunnel_http`.
+
+The relay rejects disallowed ports and denied IP literals with 403 before
+choosing a route. For direct connections it also checks every resolved IP
+immediately before dialing. IPv4-mapped addresses match IPv4 networks.
+Use network prefixes without host bits and include both address families.
+
+For a hostname routed upstream, the relay sends the name to the upstream
+without resolving it locally. **Configure destination checks on the upstream**
+to control the addresses it resolves. The local list does not restrict the
+address of the proxy itself. A refusal never changes the selected route.
+These rules apply only to requests sent through the relay. A browser following
+a PAC `DIRECT` instruction bypasses it.
+
 ## PAC and routing
 
 Point a browser at `http://127.0.0.1:1080/` to use `proxy_pac`. It advertises

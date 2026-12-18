@@ -72,13 +72,14 @@ func NormalizeProtocol(raw string) (Protocol, error) {
 
 // Config holds the parsed upstream proxy configuration.
 type Config struct {
-	UpstreamURL  *url.URL
-	TransportURL *url.URL
-	UpstreamAddr string
-	ProxyAuth    string
-	InsecureTLS  bool
-	Protocol     Protocol
-	TunnelHTTP   bool
+	UpstreamURL       *url.URL
+	TransportURL      *url.URL
+	UpstreamAddr      string
+	ProxyAuth         string
+	InsecureTLS       bool
+	Protocol          Protocol
+	TunnelHTTP        bool
+	DestinationPolicy *DestinationPolicy
 }
 
 // ParseUpstream parses and validates an upstream proxy URL (https://, http://, h2://, or h3://).

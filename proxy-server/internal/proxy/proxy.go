@@ -112,9 +112,13 @@ func NewRelay(cfg *Config, opts ...Option) (*Relay, error) {
 		},
 	}
 
+	directDialer := dialer
+	if policy := cfg.DestinationPolicy; policy != nil && len(policy.denied) != 0 {
+		directDialer = &net.Dialer{Timeout: dialer.Timeout, KeepAlive: dialer.KeepAlive, Control: policy.control}
+	}
 	directTransport := &http.Transport{
 		Proxy:                 nil,
-		DialContext:           dialer.DialContext,
+		DialContext:           directDialer.DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,
@@ -169,6 +173,10 @@ func (r *Relay) Close() {
 
 // ServeHTTP handles incoming proxy requests (both CONNECT tunnels and plain HTTP requests).
 func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if policy := r.cfg.DestinationPolicy; policy != nil && !policy.allows(req) {
+		http.Error(w, errDestinationDenied.Error(), http.StatusForbidden)
+		return
+	}
 	if req.Method == http.MethodConnect {
 		r.handleConnect(w, req)
 		return
@@ -277,6 +285,10 @@ func (r *Relay) handleHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if err != nil {
+		if errors.Is(err, errDestinationDenied) {
+			http.Error(w, errDestinationDenied.Error(), http.StatusForbidden)
+			return
+		}
 		http.Error(w, fmt.Sprintf("%s proxy error: %v", route, err), http.StatusBadGateway)
 		r.logger.Error("proxy request",
 			zap.String("method", req.Method),
@@ -657,6 +669,10 @@ func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
 		remoteReader = conn
 	}
 	if err != nil {
+		if errors.Is(err, errDestinationDenied) {
+			http.Error(w, errDestinationDenied.Error(), http.StatusForbidden)
+			return
+		}
 		http.Error(w, fmt.Sprintf("%s proxy tunnel failed: %v", route, err), http.StatusBadGateway)
 		r.logger.Error("proxy request",
 			zap.String("method", http.MethodConnect),
@@ -745,7 +761,7 @@ func (r *Relay) handleConnect(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *Relay) openDirectTunnel(req *http.Request, target string) (net.Conn, error) {
-	conn, err := r.dialer.DialContext(req.Context(), "tcp", target)
+	conn, err := r.directTransport.DialContext(req.Context(), "tcp", target)
 	if err != nil {
 		return nil, fmt.Errorf("dial %s: %w", target, err)
 	}

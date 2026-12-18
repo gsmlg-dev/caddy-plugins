@@ -37,6 +37,10 @@ type Client struct {
 	// TrustedClients replaces the loopback-only default when specified.
 	TrustedClients []netip.Prefix `json:"trusted_clients,omitempty"`
 
+	AllowedHTTPPorts       []string `json:"allowed_http_ports,omitzero"`
+	AllowedConnectPorts    []string `json:"allowed_connect_ports,omitzero"`
+	DeniedDestinationCIDRs []string `json:"denied_destination_cidrs,omitzero"`
+
 	PACRouting bool   `json:"pac_routing,omitempty"`
 	GFWList    string `json:"gfwlist,omitempty"`
 	Domains    string `json:"domains,omitempty"`
@@ -81,6 +85,22 @@ func (c *Client) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			if err := c.normalizeTrustedClients(); err != nil {
 				return d.Err(err.Error())
 			}
+		case "allowed_http_ports", "allowed_connect_ports", "denied_destination_cidrs":
+			key := d.Val()
+			field := &c.AllowedHTTPPorts
+			switch key {
+			case "allowed_connect_ports":
+				field = &c.AllowedConnectPorts
+			case "denied_destination_cidrs":
+				field = &c.DeniedDestinationCIDRs
+			}
+			if *field != nil {
+				return d.Errf("%s may only be specified once", key)
+			}
+			*field = d.RemainingArgs()
+			if len(*field) == 0 {
+				return d.ArgErr()
+			}
 		case "protocol":
 			args := d.RemainingArgs()
 			if len(args) == 0 {
@@ -119,7 +139,14 @@ func (c *Client) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			return d.Errf("unknown proxy_client option %q", d.Val())
 		}
 	}
+	if _, err := c.destinationPolicy(); err != nil {
+		return d.Err(err.Error())
+	}
 	return nil
+}
+
+func (c *Client) destinationPolicy() (*proxy.DestinationPolicy, error) {
+	return proxy.NewDestinationPolicy(c.AllowedHTTPPorts, c.AllowedConnectPorts, c.DeniedDestinationCIDRs)
 }
 
 func (c *Client) upstreamConfig() (*proxy.Config, error) {
@@ -148,7 +175,8 @@ func (c *Client) upstreamConfig() (*proxy.Config, error) {
 		return nil, errors.New("upstream requires a compatible http, https, h2, or h3 URL and protocol")
 	}
 	cfg.TunnelHTTP = c.TunnelHTTP
-	return cfg, nil
+	cfg.DestinationPolicy, err = c.destinationPolicy()
+	return cfg, err
 }
 
 func (c *Client) normalizeTrustedClients() error {
