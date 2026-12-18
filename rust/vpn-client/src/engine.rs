@@ -1,5 +1,6 @@
 use crate::{
     config::{Config, split_host_port},
+    dialer::Dialer,
     transport::{self, PacketTunnel, Remote, Stream},
 };
 use anyhow::{Context, Result, bail};
@@ -229,6 +230,7 @@ pub struct Engine {
     pub config: Config,
     pub events: crate::events::Dispatcher,
     pub policy: Policy,
+    dialer: Dialer,
     remotes: BTreeMap<String, Connections>,
     proxy_dns: OnceCell<String>,
     pub health: RwLock<BTreeMap<String, Health>>,
@@ -241,6 +243,9 @@ impl Engine {
         *self.remotes[name].ip.lock().unwrap() = Arc::new(OnceCell::new_with(Some(Ok(remote))));
     }
     pub fn new(config: Config) -> Result<Arc<Self>> {
+        Self::with_dialer(config, Dialer::default())
+    }
+    pub fn with_dialer(config: Config, dialer: Dialer) -> Result<Arc<Self>> {
         config.validate()?;
         let policy = config.policy()?;
         let remotes = config
@@ -250,6 +255,7 @@ impl Engine {
             .collect();
         Ok(Arc::new(Self {
             config,
+            dialer,
             events: crate::events::Dispatcher::default(),
             policy,
             remotes,
@@ -298,7 +304,7 @@ impl Engine {
     async fn connect_remote(&self, name: &str) -> Result<Arc<dyn Remote>> {
         let cfg = &self.config.outbounds[name];
         let started = Instant::now();
-        match transport::connect(cfg).await {
+        match transport::connect_with_dialer(cfg, &self.dialer).await {
             Ok(connection) => {
                 self.health.write().unwrap().insert(
                     name.into(),
@@ -360,18 +366,38 @@ impl Engine {
         }
     }
     pub async fn select(&self, name: &str) -> Result<(String, Option<Arc<dyn Remote>>)> {
-        self.select_for(name, false).await
+        self.select_for(name, false, None).await
     }
     pub(crate) async fn select_ip(&self, name: &str) -> Result<(String, Option<Arc<dyn Remote>>)> {
-        self.select_for(name, true).await
+        self.select_for(name, true, None).await
     }
-    async fn select_for(&self, name: &str, ip: bool) -> Result<(String, Option<Arc<dyn Remote>>)> {
+    // Hand the primary connection to one embedded session. Dropping a
+    // cancelled IP Open must also release its transport, independent of proxy
+    // streams and of any newer IP connection installed in the same slot.
+    pub(crate) async fn take_primary(&self) -> Result<(String, Arc<dyn Remote>)> {
+        let (name, remote) = self.select_ip(&self.config.default_outbound).await?;
+        let remote = remote.context("the primary must be a VPN outbound")?;
+        let mut slot = self.remotes[&name].ip.lock().unwrap();
+        if matches!(slot.get(), Some(Ok(current)) if Arc::ptr_eq(current, &remote)) {
+            *slot = Attempt::default();
+        }
+        Ok((name, remote))
+    }
+
+    pub(crate) async fn select_for(
+        &self,
+        name: &str,
+        ip: bool,
+        active_primary: Option<&str>,
+    ) -> Result<(String, Option<Arc<dyn Remote>>)> {
         let mut errors = vec![];
         for candidate in self.candidates(name) {
             if candidate == "reject" {
                 bail!("traffic rejected by routing policy");
             }
-            if candidate == "direct" {
+            // A manually managed primary already has an association. Even a
+            // fallback group must never establish a replacement for it.
+            if candidate == "direct" || active_primary == Some(candidate.as_str()) {
                 return Ok((candidate, None));
             }
             match self.named_for(&candidate, ip).await {
@@ -425,7 +451,13 @@ impl Engine {
         } else {
             let socket = tokio::time::timeout(Duration::from_secs(15), async {
                 let (target, dns) = self.direct_target(target).await?;
-                crate::platform::tcp_connect(target, dns, &self.config.egress_interface).await
+                crate::platform::tcp_with_dialer(
+                    target,
+                    dns,
+                    &self.config.egress_interface,
+                    &self.dialer,
+                )
+                .await
             })
             .await??;
             socket.set_nodelay(true)?;
@@ -444,12 +476,19 @@ impl Engine {
                 .context("VPN UDP open timeout")?;
         }
         let (target, dns) = self.direct_target(target).await?;
-        let dest = crate::platform::resolve(target, dns, &self.config.egress_interface)
-            .await?
-            .into_iter()
-            .next()
-            .context("target DNS returned no addresses")?;
-        let socket = crate::platform::udp_socket(dest, &self.config.egress_interface).await?;
+        let dest = crate::platform::resolve_with_dialer(
+            target,
+            dns,
+            &self.config.egress_interface,
+            &self.dialer,
+        )
+        .await?
+        .into_iter()
+        .next()
+        .context("target DNS returned no addresses")?;
+        let socket =
+            crate::platform::udp_with_dialer(dest, &self.config.egress_interface, &self.dialer)
+                .await?;
         let (tx, mut outgoing) = mpsc::channel::<Bytes>(256);
         let (incoming, rx) = mpsc::channel(256);
         let task = tokio::spawn(async move {

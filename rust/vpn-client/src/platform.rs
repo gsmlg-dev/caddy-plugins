@@ -1,4 +1,5 @@
 //! Linux packet devices and explicit physical egress binding.
+use crate::dialer::{Dialer, Socket};
 use anyhow::{Context, Result, bail};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -7,7 +8,16 @@ use std::{
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 pub async fn tcp_connect(target: &str, dns: &str, interface: &str) -> Result<TcpStream> {
-    let addresses = resolve(target, dns, interface).await?;
+    tcp_with_dialer(target, dns, interface, &Dialer::default()).await
+}
+
+pub(crate) async fn tcp_with_dialer(
+    target: &str,
+    dns: &str,
+    interface: &str,
+    dialer: &Dialer,
+) -> Result<TcpStream> {
+    let addresses = resolve_with_dialer(target, dns, interface, dialer).await?;
     let mut last = None;
     for address in addresses {
         let socket = if address.is_ipv4() {
@@ -18,6 +28,7 @@ pub async fn tcp_connect(target: &str, dns: &str, interface: &str) -> Result<Tcp
         if !address.ip().is_loopback() {
             bind_interface(&socket, interface)?;
         }
+        dialer.protect(Socket::Tcp(&socket), address)?;
         match socket.connect(address).await {
             Ok(stream) => return Ok(stream),
             Err(error) => last = Some(error),
@@ -28,12 +39,15 @@ pub async fn tcp_connect(target: &str, dns: &str, interface: &str) -> Result<Tcp
         .unwrap_or_else(|| anyhow::anyhow!("DNS returned no addresses")))
 }
 pub async fn udp_socket(target: SocketAddr, interface: &str) -> Result<UdpSocket> {
-    let socket = UdpSocket::bind(if target.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    })
-    .await?;
+    udp_with_dialer(target, interface, &Dialer::default()).await
+}
+
+pub(crate) async fn udp_with_dialer(
+    target: SocketAddr,
+    interface: &str,
+    dialer: &Dialer,
+) -> Result<UdpSocket> {
+    let socket = UdpSocket::from_std(dialer.udp(target)?)?;
     if !target.ip().is_loopback() {
         bind_interface(&socket, interface)?;
     }
@@ -44,6 +58,15 @@ pub async fn udp_socket(target: SocketAddr, interface: &str) -> Result<UdpSocket
 /// When a physical interface is selected, DNS must also leave through it.
 /// Calling the platform resolver after installing a default TUN route may recurse.
 pub async fn resolve(target: &str, dns: &str, interface: &str) -> Result<Vec<SocketAddr>> {
+    resolve_with_dialer(target, dns, interface, &Dialer::default()).await
+}
+
+pub(crate) async fn resolve_with_dialer(
+    target: &str,
+    dns: &str,
+    interface: &str,
+    dialer: &Dialer,
+) -> Result<Vec<SocketAddr>> {
     if let Ok(address) = target.parse() {
         return Ok(vec![address]);
     }
@@ -73,7 +96,7 @@ pub async fn resolve(target: &str, dns: &str, interface: &str) -> Result<Vec<Soc
             .set_id(rand::random())
             .set_recursion_desired(true)
             .add_query(Query::query(name, kind));
-        let socket = udp_socket(upstream, interface).await?;
+        let socket = udp_with_dialer(upstream, interface, dialer).await?;
         socket.send(&query.to_vec()?).await?;
         let mut buffer = vec![0; 65535];
         let n = tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut buffer))

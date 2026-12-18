@@ -17,6 +17,11 @@ use tokio::{
     task::JoinSet,
 };
 
+mod embedded;
+#[cfg(test)]
+mod session_tests;
+pub use embedded::{Assignment, PrimaryClosure, SessionEnd, route_until_closed, run_embedded};
+
 /// Packet interface suitable for Linux TUN or an embedded platform VPN extension.
 /// A cancelled read or write must release its wait immediately.
 #[async_trait::async_trait]
@@ -97,7 +102,7 @@ pub async fn run(engine: Arc<Engine>) -> Result<()> {
     };
     let device = crate::platform::Device::open(&config).await?;
     tracing::info!(device=%config.name,protocol=primary.protocol,outbound=%name,"TUN ready");
-    route_configured(engine, device, name, primary, direct, Some(config)).await
+    route_configured(engine, device, name, primary, direct, config).await
 }
 #[cfg(not(target_os = "linux"))]
 pub async fn run(_engine: Arc<Engine>) -> Result<()> {
@@ -246,6 +251,7 @@ enum ConnectionResult {
     },
 }
 struct PendingConnections {
+    active_primary: Option<String>,
     selections: HashMap<String, PendingConnection>,
     associations: HashMap<String, PendingConnection>,
     waiting: HashMap<Flow, WaitingFor>,
@@ -258,6 +264,7 @@ struct PendingConnections {
 impl Default for PendingConnections {
     fn default() -> Self {
         Self {
+            active_primary: None,
             selections: HashMap::new(),
             associations: HashMap::new(),
             waiting: HashMap::new(),
@@ -324,11 +331,15 @@ impl PendingConnections {
             })
             .min(MAX_SELECTION_WAIT)
             .max(Duration::from_millis(1));
+        let active_primary = self.active_primary.clone();
         let task = self.tasks.spawn(async move {
-            let result = tokio::time::timeout(budget, engine.select_ip(&selected))
-                .await
-                .context("TUN outbound selection timeout")
-                .and_then(|result| result);
+            let result = tokio::time::timeout(
+                budget,
+                engine.select_for(&selected, true, active_primary.as_deref()),
+            )
+            .await
+            .context("TUN outbound selection timeout")
+            .and_then(|result| result);
             ConnectionResult::Selected {
                 action: selected,
                 id,
@@ -627,7 +638,8 @@ impl FlowState {
 }
 
 /// Route full L3 packets. The device boundary is independent of Linux and Caddy.
-/// Rules choose an outbound once per flow; retransmissions retain that choice.
+/// Rules choose an outbound once per flow. On reconnect the device must
+/// approve changes via reconfigure. Use route_until_closed to disable redial.
 pub async fn route(
     engine: Arc<Engine>,
     device: Arc<dyn PacketDevice>,
@@ -635,7 +647,29 @@ pub async fn route(
     primary: PacketTunnel,
     direct: Option<Arc<dyn PacketDevice>>,
 ) -> Result<()> {
-    route_configured(engine, device, primary_name, primary, direct, None).await
+    let effective = embedded::configuration(&engine, &primary_name, &primary.info)?;
+    route_configured(engine, device, primary_name, primary, direct, effective).await
+}
+
+struct Router {
+    sessions: HashMap<String, Session>,
+    tasks: JoinSet<()>,
+    pending: PendingConnections,
+    incoming: mpsc::Sender<Incoming>,
+    receive: mpsc::Receiver<Incoming>,
+}
+
+impl Router {
+    fn new() -> Self {
+        let (incoming, receive) = mpsc::channel(512);
+        Self {
+            sessions: HashMap::new(),
+            tasks: JoinSet::new(),
+            pending: PendingConnections::default(),
+            incoming,
+            receive,
+        }
+    }
 }
 
 async fn route_configured(
@@ -644,25 +678,48 @@ async fn route_configured(
     primary_name: String,
     mut primary: PacketTunnel,
     direct: Option<Arc<dyn PacketDevice>>,
-    mut effective: Option<crate::config::Tun>,
+    effective: crate::config::Tun,
 ) -> Result<()> {
-    let primary_outbound = primary_name.clone();
     let discovery = start_discovery(&engine, &primary_name, &mut primary).await?;
     let event = session_events(&engine, &primary_name, &primary).await?;
-    let mut sessions: HashMap<String, Session> = HashMap::new();
-    let mut tasks = JoinSet::new();
-    let (incoming, mut receive) = mpsc::channel(512);
-    let mut generation = 1;
+    let mut router = Router::new();
     attach(
-        &mut sessions,
-        &mut tasks,
-        &incoming,
-        primary_name,
+        &mut router.sessions,
+        &mut router.tasks,
+        &router.incoming,
+        primary_name.clone(),
         primary,
-        generation,
+        1,
         event,
         discovery,
     );
+    route_loop(
+        &mut router,
+        engine,
+        device,
+        primary_name,
+        direct,
+        Some(effective),
+    )
+    .await
+}
+
+async fn route_loop(
+    router: &mut Router,
+    engine: Arc<Engine>,
+    device: Arc<dyn PacketDevice>,
+    primary_outbound: String,
+    direct: Option<Arc<dyn PacketDevice>>,
+    mut effective: Option<crate::config::Tun>,
+) -> Result<()> {
+    let Router {
+        sessions,
+        tasks,
+        pending,
+        incoming,
+        receive,
+    } = router;
+    let mut generation = 1;
     if let Some(direct) = direct {
         generation += 1;
         let config = engine
@@ -671,9 +728,9 @@ async fn route_configured(
             .as_ref()
             .context("DIRECT packet backend requires direct_device configuration")?;
         attach(
-            &mut sessions,
-            &mut tasks,
-            &incoming,
+            sessions,
+            tasks,
+            incoming,
             "direct".into(),
             device_tunnel(direct, config.mtu, config.addresses.clone()),
             generation,
@@ -685,7 +742,6 @@ async fn route_configured(
         primary_outbound: primary_outbound.clone(),
         ..Default::default()
     };
-    let mut pending = PendingConnections::default();
     let mut expire = tokio::time::interval(Duration::from_millis(250));
     expire.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -698,9 +754,9 @@ async fn route_configured(
                 let key = parsed.flow.clone();
                 let now = Instant::now();
                 if let Some(name) = state.flows.get(&key).map(|binding| binding.outbound.clone()) {
-                    state.retire_closed(&mut sessions, &name);
+                    state.retire_closed(sessions, &name);
                     if sessions.contains_key(&name) {
-                        state.send(&sessions, &name, &packet, now);
+                        state.send(sessions, &name, &packet, now);
                         continue;
                     }
                 }
@@ -719,8 +775,8 @@ async fn route_configured(
                 { meta.domain = question.name().to_utf8().trim_end_matches('.').to_ascii_lowercase(); }
                 let decision = engine.policy.decide(&meta);
                 if let Some(name) = engine.candidates(&decision.outbound).first() {
-                    state.retire_closed(&mut sessions, name);
-                    if sessions.contains_key(name) { state.send(&sessions, name, &packet, now); continue; }
+                    state.retire_closed(sessions, name);
+                    if sessions.contains_key(name) { state.send(sessions, name, &packet, now); continue; }
                 }
                 pending.select(&engine, decision.outbound, QueuedPacket { flow: key, packet, expires: now + PENDING_PACKET_LIFETIME });
             },
@@ -736,10 +792,10 @@ async fn route_configured(
                         let Some(packets) = pending.take(&WaitingFor::Selection(action.clone(), id)) else { continue };
                         match result {
                             Ok((name, remote)) => {
-                                state.retire_closed(&mut sessions, &name);
+                                state.retire_closed(sessions, &name);
                                 let now = Instant::now();
                                 for packet in packets.into_iter().filter(|packet| packet.expires > now) {
-                                    if sessions.contains_key(&name) { state.send(&sessions, &name, &packet.packet, now); }
+                                    if sessions.contains_key(&name) { state.send(sessions, &name, &packet.packet, now); }
                                     else if let Some(remote) = &remote { pending.associate(&engine, name.clone(), remote.clone(), packet); }
                                 }
                             },
@@ -754,7 +810,7 @@ async fn route_configured(
                         match result {
                             Ok(mut tunnel) => {
                                 if name == primary_outbound && let Some(previous) = effective.as_ref() {
-                                    let next = effective_config(engine.config.tun.as_ref().context("missing TUN configuration")?, &tunnel.info, &engine.config.outbounds[&name])?;
+                                    let next = embedded::configuration(&engine, &name, &tunnel.info)?;
                                     if previous.addresses != next.addresses || previous.routes != next.routes || previous.dns != next.dns {
                                         device.reconfigure(previous, &next).await.context("replace negotiated TUN configuration")?;
                                         effective = Some(next);
@@ -775,10 +831,10 @@ async fn route_configured(
                                     },
                                 };
                                 generation += 1;
-                                attach(&mut sessions, &mut tasks, &incoming, name.clone(), tunnel, generation, event, discovery);
+                                attach(sessions, tasks, incoming, name.clone(), tunnel, generation, event, discovery);
                                 let now = Instant::now();
                                 for packet in packets.into_iter().filter(|packet| packet.expires > now) {
-                                    state.send(&sessions, &name, &packet.packet, now);
+                                    state.send(sessions, &name, &packet.packet, now);
                                 }
                             },
                             Err(error) => {
@@ -791,12 +847,12 @@ async fn route_configured(
             },
             packet = receive.recv() => match packet {
                 Some(Incoming::Packet(name, id, packet)) => {
-                    if let Some(packet) = state.receive(&engine, &sessions, &name, id, &packet, Instant::now()) {
+                    if let Some(packet) = state.receive(&engine, sessions, &name, id, &packet, Instant::now()) {
                         device.write_packet(&packet).await?;
                     }
                 },
                 Some(Incoming::Closed(name, id)) => {
-                    if state.close(&mut sessions, &name, id) {
+                    if state.close(sessions, &name, id) {
                         tracing::warn!(outbound=%name, "IP association closed; subsequent flows may reconnect");
                     }
                 },
@@ -986,6 +1042,37 @@ async fn session_events(
         .await
 }
 
+fn session(
+    tunnel: &PacketTunnel,
+    generation: u64,
+    events: Option<crate::events::Session>,
+    discovery: Option<crate::transport::TaskGuard>,
+) -> Session {
+    Session {
+        send: tunnel.send.clone(),
+        addresses: tunnel.info.addresses.clone(),
+        generation,
+        lease_ipv4: if tunnel
+            .info
+            .capabilities
+            .iter()
+            .any(|value| value == "dhcpv4")
+        {
+            tunnel
+                .info
+                .addresses
+                .first()
+                .and_then(|value| value.parse::<ipnet::IpNet>().ok())
+                .map(|prefix| prefix.addr())
+        } else {
+            None
+        },
+        quic_connection: tunnel.quic_connection.clone(),
+        _events: events,
+        _discovery: discovery,
+    }
+}
+
 fn attach(
     sessions: &mut HashMap<String, Session>,
     tasks: &mut JoinSet<()>,
@@ -998,29 +1085,7 @@ fn attach(
 ) {
     sessions.insert(
         name.clone(),
-        Session {
-            send: tunnel.send.clone(),
-            addresses: tunnel.info.addresses.clone(),
-            generation,
-            lease_ipv4: if tunnel
-                .info
-                .capabilities
-                .iter()
-                .any(|value| value == "dhcpv4")
-            {
-                tunnel
-                    .info
-                    .addresses
-                    .first()
-                    .and_then(|value| value.parse::<ipnet::IpNet>().ok())
-                    .map(|prefix| prefix.addr())
-            } else {
-                None
-            },
-            quic_connection: tunnel.quic_connection.clone(),
-            _events: events,
-            _discovery: discovery,
-        },
+        session(&tunnel, generation, events, discovery),
     );
     let incoming = incoming.clone();
     tasks.spawn(async move {
@@ -1277,7 +1342,7 @@ mod tests {
             "edge".into(),
             primary,
             None,
-            Some(effective),
+            effective,
         ));
         drop(close);
         drop(_outgoing);
@@ -1702,7 +1767,7 @@ mod tests {
         }
     }
 
-    fn test_packet(destination: &str) -> Bytes {
+    pub(super) fn test_packet(destination: &str) -> Bytes {
         let packet = "45000021000140004011063f0a4d0002c633640ac3500035000dc3ef68656c6c6f";
         let data: Vec<u8> = (0..packet.len())
             .step_by(2)
@@ -2336,7 +2401,7 @@ mod tests {
         Ok(())
     }
 
-    fn echo_reply(packet: &[u8]) -> Vec<u8> {
+    pub(super) fn echo_reply(packet: &[u8]) -> Vec<u8> {
         let parsed = parse_ip(packet).unwrap();
         let mut reply =
             rewrite_addresses(packet, Some(parsed.flow.dst), Some(parsed.flow.src)).unwrap();

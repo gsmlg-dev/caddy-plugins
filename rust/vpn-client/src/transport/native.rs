@@ -22,17 +22,24 @@ pub async fn quic_connection(
     config: &Outbound,
     alpn: &[u8],
 ) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    quic_with_dialer(config, alpn, &Dialer::default()).await
+}
+
+pub(super) async fn quic_with_dialer(
+    config: &Outbound,
+    alpn: &[u8],
+    dialer: &Dialer,
+) -> Result<(quinn::Endpoint, quinn::Connection)> {
     let address: SocketAddr = tokio::net::lookup_host(&config.address)
         .await?
         .next()
         .context("server name returned no addresses")?;
-    let bind: SocketAddr = if address.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    }
-    .parse()?;
-    let mut endpoint = quinn::Endpoint::client(bind)?;
+    let mut endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        dialer.udp(address)?,
+        Arc::new(quinn::TokioRuntime),
+    )?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls(config, alpn)?)?;
     let mut quic = quinn::ClientConfig::new(Arc::new(crypto));
     let mut settings = quinn::TransportConfig::default();
@@ -51,8 +58,12 @@ pub async fn quic_connection(
 
 impl Native {
     pub async fn connect(config: &Outbound) -> Result<Self> {
+        Self::connect_with_dialer(config, &Dialer::default()).await
+    }
+    pub(super) async fn connect_with_dialer(config: &Outbound, dialer: &Dialer) -> Result<Self> {
         let token = config.credential()?;
-        let (endpoint, connection) = quic_connection(config, gsmlg_vpn_protocol::ALPN).await?;
+        let (endpoint, connection) =
+            quic_with_dialer(config, gsmlg_vpn_protocol::ALPN, dialer).await?;
         let associations = Arc::new(Mutex::new(HashMap::<u64, mpsc::Sender<Bytes>>::new()));
         let read_connection = connection.clone();
         let routes = associations.clone();

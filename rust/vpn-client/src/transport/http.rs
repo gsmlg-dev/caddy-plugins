@@ -9,7 +9,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::net::TcpStream;
 
 type H3Request = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 type H3Stream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
@@ -36,7 +35,10 @@ impl Drop for AssociationGuard {
 
 impl H3 {
     pub async fn connect(config: &Outbound) -> Result<Self> {
-        let (endpoint, connection) = native::quic_connection(config, b"h3").await?;
+        Self::connect_with_dialer(config, &Dialer::default()).await
+    }
+    pub(super) async fn connect_with_dialer(config: &Outbound, dialer: &Dialer) -> Result<Self> {
+        let (endpoint, connection) = native::quic_with_dialer(config, b"h3", dialer).await?;
         let (observed, mut settings) = super::settings::Observed::new(connection.clone());
         let (mut driver, requests) = h3::client::builder()
             .enable_datagram(true)
@@ -264,7 +266,10 @@ pub struct H2 {
 }
 impl H2 {
     pub async fn connect(config: &Outbound) -> Result<Self> {
-        let socket = TcpStream::connect(&config.address).await?;
+        Self::connect_with_dialer(config, &Dialer::default()).await
+    }
+    pub(super) async fn connect_with_dialer(config: &Outbound, dialer: &Dialer) -> Result<Self> {
+        let socket = crate::platform::tcp_with_dialer(&config.address, "", "", dialer).await?;
         socket.set_nodelay(true)?;
         let peer_addr = socket.peer_addr()?.to_string();
         let tls = tokio_rustls::TlsConnector::from(Arc::new(tls(config, b"h2")?));

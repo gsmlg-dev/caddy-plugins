@@ -37,6 +37,53 @@ Fallback applies before an authenticated association request is sent. TLS certif
 
 The IP profile uses inner MTU 1280 and initial QUIC packet size 1400. A path or peer without enough datagram capacity fails the association; it does not silently change reliability semantics. UDP datagrams also have to fit the selected transport's datagram capacity. This implementation does not fragment arbitrary application UDP datagrams into a proprietary wire format.
 
+## Embedding a host-managed IP session
+
+Create a per-client `dialer::Dialer` with a synchronous socket callback and
+pass it to `Engine::with_dialer(config, dialer)`. The callback borrows a
+`Socket::Udp` or `Socket::Tcp` and receives the numeric peer. On Android use
+`std::os::fd::AsRawFd` and return an I/O error if `VpnService.protect(fd)`
+returns false. Do not close or retain the descriptor. The callback runs before
+the first QUIC packet or TCP connect, including H3 to H2 fallback, independent
+proxy connections and explicit direct TCP/UDP sockets. A refusal produces
+`ProtectionFailed` and stops both transport and group fallback. OS resolver
+sockets belong to the platform. Resolve and pin numeric endpoint addresses
+before taking over routing, retaining the certificate name in `server_name`.
+
+```rust,ignore
+let dialer = Dialer::new(move |socket, peer| host.protect(socket.as_raw_fd(), peer));
+let engine = Engine::with_dialer(config, dialer)?;
+let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+let session = tokio::spawn(tun::run_embedded(
+    engine.clone(),
+    |assignment| async move {
+        // Check the peer's Reply and effective addresses, routes and DNS.
+        open_approved_device(assignment).await
+    },
+    None,
+    async { let _ = stopped.await; },
+));
+// On host shutdown or replacement, signal first and wait for cleanup.
+let _ = stop.send(());
+let end = session.await??;
+```
+
+`run_embedded` opens the selected primary once and passes the actual outbound,
+protocol, raw reply and effective TUN settings to the host. Return an owned
+`Arc<dyn PacketDevice>` only after approval. The setup future and device I/O
+must be cancellation-safe. Put interface cleanup in the device's `Drop` and
+release any other strong references. Awaiting the session returns
+`SessionEnd::Cancelled` or `SessionEnd::PrimaryClosed(reason)` after the
+primary packet tasks stop. Handshake, setup and device errors return `Err`.
+No traffic triggers a new primary. Call again to approve a new assignment.
+HTTP and SOCKS listeners sharing the engine retain independent connections.
+
+For hosts already using `Engine::ip`, pass the approved tunnel and concrete
+node name to `tun::route_until_closed` for the same manual lifecycle. The
+lower-level `tun::route` keeps its on-demand reconnect behavior. A change to
+effective addresses, routes or DNS must pass `PacketDevice::reconfigure`
+before any packet reaches the replacement. Its default rejects changes.
+
 ## Rules, groups and DNS
 
 Supported matchers are `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `SRC-IP-CIDR`, `DST-PORT`, `NETWORK`, `INBOUND`, `RULE-SET`, and `MATCH`. Rules are evaluated in order. `direct` and `reject` are reserved case-insensitive actions; named outbounds retain case. Rule sets contain matchers only. Cycles, excessive nesting, invalid domains and malformed port lists are rejected during validation.

@@ -1,4 +1,7 @@
-use crate::config::Outbound;
+use crate::{
+    config::Outbound,
+    dialer::{Dialer, ProtectionFailed},
+};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use gsmlg_vpn_protocol::{MAX_CONTROL, Open, Reply};
@@ -131,6 +134,22 @@ pub struct PacketTunnel {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 impl PacketTunnel {
+    /// Stop and join the association's packet pumps without stopping the engine.
+    pub async fn shutdown(&mut self) -> Result<()> {
+        for task in &self.tasks {
+            task.abort();
+        }
+        let mut result = Ok(());
+        for task in self.tasks.drain(..) {
+            if let Err(error) = task.await
+                && !error.is_cancelled()
+            {
+                result = Err(error.into());
+            }
+        }
+        result
+    }
+
     pub fn new(
         send: mpsc::Sender<Bytes>,
         receive: mpsc::Receiver<Bytes>,
@@ -187,6 +206,10 @@ pub trait Remote: Send + Sync {
 }
 
 pub async fn connect(config: &Outbound) -> Result<Arc<dyn Remote>> {
+    connect_with_dialer(config, &Dialer::default()).await
+}
+
+pub async fn connect_with_dialer(config: &Outbound, dialer: &Dialer) -> Result<Arc<dyn Remote>> {
     // Local trust and credential errors are configuration failures, never fallback signals.
     config
         .credential()
@@ -196,9 +219,18 @@ pub async fn connect(config: &Outbound) -> Result<Arc<dyn Remote>> {
     for protocol in &config.protocols {
         let connection = tokio::time::timeout(config.timeout(), async {
             match protocol.as_str() {
-                "quic" => Ok(Arc::new(native::Native::connect(config).await?) as Arc<dyn Remote>),
-                "h3" => Ok(Arc::new(http::H3::connect(config).await?) as Arc<dyn Remote>),
-                "h2" => Ok(Arc::new(http::H2::connect(config).await?) as Arc<dyn Remote>),
+                "quic" => Ok(
+                    Arc::new(native::Native::connect_with_dialer(config, dialer).await?)
+                        as Arc<dyn Remote>,
+                ),
+                "h3" => Ok(
+                    Arc::new(http::H3::connect_with_dialer(config, dialer).await?)
+                        as Arc<dyn Remote>,
+                ),
+                "h2" => Ok(
+                    Arc::new(http::H2::connect_with_dialer(config, dialer).await?)
+                        as Arc<dyn Remote>,
+                ),
                 _ => bail!("unsupported transport"),
             }
         })
@@ -208,6 +240,7 @@ pub async fn connect(config: &Outbound) -> Result<Arc<dyn Remote>> {
                 tracing::info!(protocol=remote.protocol(),server=%config.server_name,"VPN transport established");
                 return Ok(remote);
             }
+            Ok(Err(err)) if terminal(&err) => return Err(err),
             Ok(Err(err)) => {
                 if security_failure(&err) {
                     return Err(FatalConnect(format!("{protocol}: {err:#}")).into());
@@ -229,7 +262,9 @@ impl std::fmt::Display for FatalConnect {
 }
 impl std::error::Error for FatalConnect {}
 pub fn terminal(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| cause.is::<FatalConnect>())
+    error
+        .chain()
+        .any(|cause| cause.is::<FatalConnect>() || cause.is::<ProtectionFailed>())
 }
 fn security_failure(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
