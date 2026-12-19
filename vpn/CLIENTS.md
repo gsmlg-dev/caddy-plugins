@@ -31,6 +31,41 @@ For Caddy embedding, use `vpn { client workstation { config /path/client.json } 
 in the global options block. A server and a client can exist in the same Caddy
 process. See the [server guide](README.md) for the complete Caddyfile shape.
 
+## Embedded client startup and recovery
+
+Caddy validates each `apps.vpn.clients.<name>` configuration before accepting
+it. Missing credentials, an unreadable CA file or an invalid rule can still
+reject a configuration. Each valid client starts in the background. Caddy can
+serve HTTP and accept reloads while a gateway is offline. The standalone Go
+and Rust commands retain their own startup and exit behavior.
+
+- **Proxy only** (omit `tun`). Local listeners can start without connecting to
+  a gateway. A request or a configured health check can trigger a connection.
+- **With a TUN**, including `configure: false`. The client pins endpoint
+  addresses, opens the primary IP session and prepares the device before
+  opening its own SOCKS, HTTP and DNS listeners. Other named clients start
+  independently.
+- **Recovery.** DNS and pre-Open transport failures, temporary DHCP lease
+  unavailability and local runtime failures trigger retries after 1, 2, 4, 8,
+  16 and then 30 seconds. A successful start resets the delay. After a
+  disconnect the client keeps its TUN and listeners and tries to restore the
+  primary session even when idle. New traffic shares the same outbound worker.
+- **Terminal failures.** A certificate error, authentication or policy denial,
+  or an Open without a definite result stops automatic retries for that
+  attempt. The client never replays the request over another transport or
+  silently switches to DIRECT. After a terminal startup failure, correct the
+  cause and reload once with that client removed, then load it again. An
+  unchanged client retains its current state across unrelated reloads.
+
+Check the named client's `VPN client ready` log for successful startup. Use
+`on_connect` and `on_disconnect` to track individual IP sessions. A successful
+`caddy validate` or HTTP response alone does not establish VPN connectivity.
+
+**Host routing still applies to web traffic.** A managed TUN can change the
+host's routes and resolver settings. Keep web return paths and required DNS
+reachable outside the tunnel. Use split routes or isolate the client in a
+separate network namespace when the VPN must own a default route.
+
 ## Configuration
 
 [client-proxy.json](examples/client-proxy.json) runs SOCKS5, HTTP CONNECT/forward
@@ -69,10 +104,11 @@ configures the interface and routing. It does not create a fake packet backend.
 ## IP sessions, dynamic addresses and discovery
 
 [client-extensions.json](examples/client-extensions.json) is shared by Go
-and Rust. Replace its example host, script paths and interface names. Only
-`run` on an active IP tunnel executes the outbound's local `on_connect` and
-`on_disconnect` programs. They are absolute executable paths with no shell or
-arguments. The [event variables](README.md#local-notifications) include the
+and Rust. Replace its example host, script paths and interface names. An
+active IP tunnel in Caddy or the standalone `run` command executes the
+outbound's local `on_connect` and `on_disconnect` programs. Use absolute
+executable paths without a shell or arguments. The
+[event variables](README.md#local-notifications) include the
 outbound, actual transport, peer, assigned address, TUN and session ID.
 Scripts run with a minimal environment and bounded time, concurrency and
 queues. Handle disconnects idempotently, including takeover and shutdown.

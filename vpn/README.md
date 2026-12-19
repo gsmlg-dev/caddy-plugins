@@ -305,6 +305,14 @@ on the deployment network, especially after migration.
 
 ## Reload and shutdown
 
+Each named VPN client runs in its own background goroutine. An unreachable
+gateway, a pending TLS handshake or a failed client device does not block
+Caddy startup, other clients or HTTP reloads. Caddy still validates client
+configuration during provisioning. VPN server startup, including ownership
+of its listeners and devices, remains synchronous. See [embedded client
+startup and recovery](CLIENTS.md#embedded-client-startup-and-recovery) for
+retry limits, readiness and host routing considerations.
+
 The application uses shared resource leases because Caddy starts the new
 configuration before stopping the old one. An unchanged client is started once
 and retained across the overlap; the old configuration does not cancel the new
@@ -322,10 +330,10 @@ Changing an existing client's resource configuration requires removing that
 client before loading its replacement, or restarting Caddy. This prevents two
 configurations from simultaneously owning the same TUN/default route.
 
-Provisioning failures and repeated cleanup are safe. The final owner closes
-listeners, cancels sessions, and releases device resources. Caddy app startup
-order is not assumed: the HTTP app's wrapper can attach before or after the VPN
-app starts.
+Provisioning failures and repeated cleanup are safe. The final owner cancels
+pending handshakes, retries and sessions, then waits for the client to release
+its listeners, device and routes. The HTTP app's wrapper can attach before or
+after the VPN app starts.
 
 ## Validation
 
@@ -334,7 +342,7 @@ Focused validation:
 ```sh
 go test -mod=readonly -race ./vpn/...
 go vet -mod=readonly ./vpn/...
-VPN_CADDY_BINARY="$PWD/bin/caddy-vpn" go test -mod=readonly -race ./vpn/integration -run TestCaddyBinarySharedPortAndReload
+VPN_CADDY_BINARY="$PWD/bin/caddy-vpn" go test -mod=readonly -race ./vpn/integration -run TestCaddyBinary
 ```
 
 The suite uses actual QUIC v1/v2 and HTTP transports with authenticated local
@@ -343,10 +351,12 @@ active QUIC path migration, static-address reconnect replacement, ACL rejection,
 Caddyfile adaptation and overlapping resource ownership. The optional binary
 test starts the built Caddy plugin, checks native QUIC/H3/H2 TCP and UDP traffic
 alongside an ordinary H3 site, then reloads the configuration while keeping an
-existing tunnel usable. Integration tests use
-an injected packet backend so they do not require root or alter the test host's
-network. Separate [opt-in device tests](CLIENTS.md#verification) exercise real
-Linux and FreeBSD interfaces. The unprivileged integration results do not
+existing tunnel usable. A second process test stalls a VPN handshake and checks
+the ordinary site and a separate local proxy through reload, retry and client
+removal. The transport tests use an injected packet backend so they do not
+require root or alter the test host's network. Separate
+[opt-in device tests](CLIENTS.md#verification) exercise real Linux and
+FreeBSD interfaces. The unprivileged integration results do not
 establish that host routes, DNS or forwarding work in a deployment environment.
 
 Primary protocol references: [QUIC](https://www.rfc-editor.org/rfc/rfc9000),
