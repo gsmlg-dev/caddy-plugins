@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,17 +29,10 @@ import (
 // process, listener pool, HTTP app and overlapping configuration lifecycle.
 // It needs no network administration privileges or external Internet access.
 func TestCaddyBinarySharedPortAndReload(t *testing.T) {
-	binary := os.Getenv("VPN_CADDY_BINARY")
-	if binary == "" {
-		t.Skip("set VPN_CADDY_BINARY to the built Caddy VPN binary")
-	}
-	binary, err := filepath.Abs(binary)
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
 	cert, key, roots := caddyFixtureCertificate(t, dir)
-	address, admin := unusedTCPAddress(t), unusedTCPAddress(t)
+	addresses := unusedTCPAddresses(t, 2)
+	address, admin := addresses[0], addresses[1]
 	response := map[string]any{"handler": "static_response", "body": "ordinary site intact"}
 	config := map[string]any{
 		"admin":   map[string]any{"listen": admin},
@@ -61,42 +55,7 @@ func TestCaddyBinarySharedPortAndReload(t *testing.T) {
 			}}},
 		},
 	}
-	encoded, err := json.Marshal(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	configFile := filepath.Join(dir, "caddy.json")
-	if err = os.WriteFile(configFile, encoded, 0600); err != nil {
-		t.Fatal(err)
-	}
-	logPath := filepath.Join(dir, "caddy.log")
-	log, err := os.Create(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer log.Close()
-	cmd := exec.Command(binary, "run", "--config", configFile)
-	cmd.Env = append(os.Environ(), "XDG_DATA_HOME="+filepath.Join(dir, "data"), "XDG_CONFIG_HOME="+filepath.Join(dir, "config"))
-	cmd.Stdout, cmd.Stderr = log, log
-	if err = cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(os.Interrupt)
-		select {
-		case <-done:
-		case <-time.After(4 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-			t.Error("Caddy did not stop gracefully")
-		}
-		if t.Failed() {
-			output, _ := os.ReadFile(logPath)
-			t.Logf("Caddy output: %s", output)
-		}
-	})
+	startCaddyProcess(t, dir, config)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	adminHTTP := &http.Client{Timeout: 2 * time.Second}
@@ -178,7 +137,69 @@ func TestCaddyBinarySharedPortAndReload(t *testing.T) {
 	checkTransports()
 	checkSite("ordinary site intact")
 	response["body"] = "ordinary site reloaded"
-	encoded, _ = json.Marshal(config)
+	loadCaddyConfig(t, adminHTTP, admin, config)
+	checkUDP(survivor, "after reload")
+	checkTransports()
+	checkSite("ordinary site reloaded")
+}
+
+func startCaddyProcess(t *testing.T, dir string, config any) {
+	t.Helper()
+	binary := os.Getenv("VPN_CADDY_BINARY")
+	if binary == "" {
+		t.Skip("set VPN_CADDY_BINARY to the built Caddy VPN binary")
+	}
+	binary, err := filepath.Abs(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configFile := filepath.Join(dir, "caddy.json")
+	if err = os.WriteFile(configFile, encoded, 0600); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, "caddy.log")
+	log, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	cmd := exec.Command(binary, "run", "--config", configFile)
+	cmd.Env = append(os.Environ(), "XDG_DATA_HOME="+filepath.Join(dir, "data"), "XDG_CONFIG_HOME="+filepath.Join(dir, "config"))
+	cmd.Stdout, cmd.Stderr = log, log
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(os.Interrupt)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("Caddy process failed: %v", err)
+			}
+		case <-time.After(4 * time.Second):
+			_ = cmd.Process.Kill()
+			<-done
+			t.Error("Caddy did not stop gracefully")
+		}
+		if t.Failed() {
+			output, _ := os.ReadFile(logPath)
+			t.Logf("Caddy output: %s", output)
+		}
+	})
+}
+
+func loadCaddyConfig(t *testing.T, adminHTTP *http.Client, admin string, config any) {
+	t.Helper()
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
 	loaded, err := adminHTTP.Post("http://"+admin+"/load", "application/json", bytes.NewReader(encoded))
 	if err != nil {
 		t.Fatal(err)
@@ -188,20 +209,25 @@ func TestCaddyBinarySharedPortAndReload(t *testing.T) {
 	if loaded.StatusCode != http.StatusOK {
 		t.Fatalf("reload failed: %s", loadBody)
 	}
-	checkUDP(survivor, "after reload")
-	checkTransports()
-	checkSite("ordinary site reloaded")
 }
 
 func unusedTCPAddress(t *testing.T) string {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	return unusedTCPAddresses(t, 1)[0]
+}
+
+func unusedTCPAddresses(t *testing.T, count int) []string {
+	t.Helper()
+	addresses := make([]string, count)
+	for i := range addresses {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close() // Keep reservations distinct until all addresses are known.
+		addresses[i] = listener.Addr().String()
 	}
-	address := listener.Addr().String()
-	listener.Close()
-	return address
+	return addresses
 }
 
 func caddyFixtureCertificate(t *testing.T, dir string) (string, string, *x509.CertPool) {
@@ -230,4 +256,95 @@ func caddyFixtureCertificate(t *testing.T, dir string) (string, string, *x509.Ce
 	parsed, _ := x509.ParseCertificate(der)
 	pool.AddCert(parsed)
 	return certPath, keyPath, pool
+}
+
+// Hold TLS open well beyond the admin and site request deadlines. The web
+// service and a second, independent client must start and reload in the meantime.
+func TestCaddyBinaryOfflineClientDoesNotBlockWeb(t *testing.T) {
+	gateway, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gateway.Close()
+	accept := func() net.Conn {
+		t.Helper()
+		_ = gateway.SetDeadline(time.Now().Add(5 * time.Second))
+		conn, err := gateway.Accept()
+		if err != nil {
+			t.Fatal("missing VPN connection attempt:", err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var header [5]byte
+		if _, err := io.ReadFull(conn, header[:]); err != nil || header[0] != 0x16 {
+			t.Fatalf("VPN client did not start a TLS handshake: %x, %v", header, err)
+		}
+		return conn
+	}
+	addresses := unusedTCPAddresses(t, 3)
+	site, admin, proxy := addresses[0], addresses[1], addresses[2]
+	response := map[string]any{"handler": "static_response", "body": "online"}
+	clients := map[string]any{
+		"offline": map[string]any{
+			"outbounds": map[string]client.Remote{"edge": {
+				Address: gateway.Addr().String(), ServerName: "vpn.test", Token: testToken,
+				Protocols: []string{"h2"}, DialTimeoutMS: 30000,
+			}},
+			"default_outbound": "edge", "tun": map[string]any{"configure": false},
+		},
+		"local": client.Config{DefaultOutbound: "direct", HTTPListen: proxy},
+	}
+	config := map[string]any{
+		"admin": map[string]any{"listen": admin},
+		"apps": map[string]any{
+			"vpn": map[string]any{"clients": clients},
+			"http": map[string]any{"servers": map[string]any{"web": map[string]any{
+				"listen": []string{site}, "routes": []any{map[string]any{"handle": []any{response}}},
+			}}},
+		},
+	}
+	startCaddyProcess(t, t.TempDir(), config)
+	first := accept()
+	local := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{}}
+	defer local.CloseIdleConnections()
+	viaProxy := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{
+		Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: proxy}),
+	}}
+	defer viaProxy.CloseIdleConnections()
+	checkSite := func(want string, starting bool) {
+		t.Helper()
+		for _, hc := range []*http.Client{local, viaProxy} {
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				resp, err := hc.Get("http://" + site + "/")
+				if err != nil {
+					if starting && time.Now().Before(deadline) {
+						time.Sleep(10 * time.Millisecond)
+						continue
+					}
+					t.Fatalf("site unavailable with VPN handshake pending: %v", err)
+				}
+				body, err := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if err != nil || resp.StatusCode != http.StatusOK || string(body) != want {
+					t.Fatalf("site returned %s, %q, %v; want 200, %q", resp.Status, body, err, want)
+				}
+				break
+			}
+		}
+	}
+	checkSite("online", true)
+	response["body"] = "reloaded"
+	loadCaddyConfig(t, local, admin, config)
+	checkSite("reloaded", false)
+	_ = first.Close() // Failure before Open must lead to a fresh attempt.
+	next := accept()
+	delete(clients, "offline")
+	response["body"] = "removed"
+	loadCaddyConfig(t, local, admin, config)
+	_ = next.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.Copy(io.Discard, next); err != nil {
+		t.Fatalf("removal did not end the pending TLS handshake: %v", err)
+	}
+	checkSite("removed", false)
 }

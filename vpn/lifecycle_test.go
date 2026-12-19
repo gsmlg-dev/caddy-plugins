@@ -4,13 +4,18 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"net"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/gsmlg-dev/caddy-plugins/vpn/client"
 	"github.com/gsmlg-dev/caddy-plugins/vpn/device"
 	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
 	"github.com/gsmlg-dev/caddy-plugins/vpn/server"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type countedDevice struct {
@@ -139,35 +144,153 @@ func TestListenerOwnershipChangeFailsBeforeReplacingRuntime(t *testing.T) {
 }
 
 func TestClientLeaseStartsOnceAndKeepsOldContextIndependent(t *testing.T) {
-	cfg := client.Config{DefaultOutbound: "direct"}
-	first, err := acquireClient(t.Name(), cfg)
+	synctest.Test(t, func(t *testing.T) {
+		cfg := client.Config{DefaultOutbound: "direct"}
+		first, err := acquireClient(t.Name(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer releaseClient(first)
+		core, logs := observer.New(zap.InfoLevel)
+		first.start(zap.New(core))
+		second, err := acquireClient(t.Name(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first != second {
+			releaseClient(second)
+			t.Fatal("client duplicated across reload")
+		}
+		second.start(zap.New(core))
+		releaseClient(second)
+		synctest.Wait()
+		if logs.Len() != 1 || logs.All()[0].Message != "VPN client ready" {
+			t.Fatalf("expected exactly one successful startup, got %v", logs.All())
+		}
+		select {
+		case <-first.ctx.Done():
+			t.Fatal("old lease cleanup stopped live client")
+		default:
+		}
+		changed := cfg
+		changed.SOCKSListen = "127.0.0.1:0"
+		if lease, err := acquireClient(t.Name(), changed); err == nil {
+			releaseClient(lease)
+			t.Fatal("changed live client resource config silently reused")
+		}
+	})
+}
+
+func TestClientStartupRetriesSurviveReloadAndStopWithLastOwner(t *testing.T) {
+	// Leave the port occupied. Each real listen attempt must fail immediately.
+	busy, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer releaseClient(first)
-	if err = first.start(); err != nil {
-		t.Fatal(err)
+	defer busy.Close()
+	synctest.Test(t, func(t *testing.T) {
+		cfg := client.Config{DefaultOutbound: "direct", HTTPListen: busy.Addr().String()}
+		core, logs := observer.New(zap.InfoLevel)
+		start := func() *App {
+			t.Helper()
+			r, err := acquireClient(t.Name(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			app := &App{clientLeases: map[string]*clientRuntime{t.Name(): r}, logger: zap.New(core)}
+			t.Cleanup(func() { _ = app.Cleanup() })
+			if err := app.Start(); err != nil {
+				t.Fatalf("client runtime failure escaped App.Start: %v", err)
+			}
+			synctest.Wait()
+			return app
+		}
+		owner := start()
+		for i, seconds := range []time.Duration{1, 2, 4, 8, 16, 30, 30} {
+			entries := logs.All()
+			if len(entries) != i+1 || entries[i].Level != zap.WarnLevel || entries[i].ContextMap()["retry_in"] != seconds*time.Second {
+				t.Fatalf("retry %d should wait %ds, got %v", i, seconds, entries)
+			}
+			if i == 2 {
+				replacement := start()
+				if err := owner.Stop(); err != nil {
+					t.Fatal(err)
+				}
+				owner = replacement
+			}
+			time.Sleep(seconds*time.Second - time.Nanosecond)
+			synctest.Wait()
+			if logs.Len() != i+1 {
+				t.Fatal("client restarted before the backoff expired")
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+		}
+		r := owner.clientLeases[t.Name()]
+		before := time.Now()
+		if err := owner.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-r.done:
+		default:
+			t.Fatal("last owner did not join the client worker")
+		}
+		if !time.Now().Equal(before) {
+			t.Fatal("shutdown waited for the retry timer")
+		}
+		time.Sleep(time.Minute)
+		if logs.Len() != 8 {
+			t.Fatalf("expected eight attempts and no further retries, got %v", logs.All())
+		}
+	})
+}
+
+func TestClientValidationDoesNotStartWorker(t *testing.T) {
+	if invalid, err := acquireClient(t.Name(), client.Config{DefaultOutbound: "missing"}); err == nil {
+		releaseClient(invalid)
+		t.Fatal("invalid default outbound accepted")
 	}
-	second, err := acquireClient(t.Name(), cfg)
+	r, err := acquireClient(t.Name(), client.Config{DefaultOutbound: "direct"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first != second {
-		t.Fatal("client duplicated across reload")
-	}
-	if err = second.start(); err != nil {
-		t.Fatal(err)
-	}
-	releaseClient(second)
+	first := r.first
+	releaseClient(r)
 	select {
-	case <-first.ctx.Done():
-		t.Fatal("old lease cleanup stopped live client")
+	case <-r.done:
 	default:
+		t.Fatal("unstarted client not released")
 	}
-	changed := cfg
-	changed.SOCKSListen = "127.0.0.1:0"
-	if lease, err := acquireClient(t.Name(), changed); err == nil {
-		releaseClient(lease)
-		t.Fatal("changed live client resource config silently reused")
+	if err := first.Start(t.Context()); err == nil {
+		_ = first.Close()
+		t.Fatal("validation left a reusable client behind")
 	}
+}
+
+func TestClientStartupAndFinalReleaseRace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for range 50 {
+			r, err := acquireClient(t.Name(), client.Config{DefaultOutbound: "direct"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := make(chan struct{})
+			go func() { <-start; r.start(zap.NewNop()) }()
+			go func() { <-start; releaseClient(r) }()
+			close(start)
+			synctest.Wait()
+			select {
+			case <-r.done:
+			default:
+				t.Fatal("client worker survived its final release")
+			}
+			runtimes.Lock()
+			registered := runtimes.clients[t.Name()] != nil
+			runtimes.Unlock()
+			if registered || r.ctx.Err() == nil {
+				t.Fatal("final release retained a client registration or context")
+			}
+		}
+	})
 }

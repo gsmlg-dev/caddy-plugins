@@ -132,10 +132,8 @@ func (a *App) Start() error {
 			return fmt.Errorf("starting VPN server %s: %w", name, err)
 		}
 	}
-	for name, c := range a.clientLeases {
-		if err := c.start(); err != nil {
-			return fmt.Errorf("starting VPN client %s: %w", name, err)
-		}
+	for _, c := range a.clientLeases {
+		c.start(a.logger)
 	}
 	return nil
 }
@@ -278,10 +276,11 @@ func releaseServer(r *serverRuntime) {
 
 type clientRuntime struct {
 	name, key string
-	client    *client.Client
+	config    []byte
+	first     *client.Client
 	refs      int
-	mu        sync.Mutex
-	started   bool
+	once      sync.Once
+	done      chan struct{}
 	ctx       context.Context
 	cancel    context.CancelFunc
 }
@@ -307,22 +306,14 @@ func acquireClient(name string, cfg client.Config) (*clientRuntime, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &clientRuntime{name: name, key: key, client: c, refs: 1, ctx: ctx, cancel: cancel}
+	r := &clientRuntime{
+		name: name, key: key, config: encoded, first: c, refs: 1,
+		ctx: ctx, cancel: cancel, done: make(chan struct{}),
+	}
 	runtimes.clients[name] = r
 	return r, nil
 }
-func (r *clientRuntime) start() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.started {
-		return nil
-	}
-	if err := r.client.Start(r.ctx); err != nil {
-		return err
-	}
-	r.started = true
-	return nil
-}
+
 func releaseClient(r *clientRuntime) {
 	runtimes.Lock()
 	r.refs--
@@ -333,7 +324,12 @@ func releaseClient(r *clientRuntime) {
 	delete(runtimes.clients, r.name)
 	runtimes.Unlock()
 	r.cancel()
-	_ = r.client.Close()
+	// Validation-only leases have no worker to close the provisioned client.
+	r.once.Do(func() {
+		_ = r.first.Close()
+		close(r.done)
+	})
+	<-r.done
 }
 
 var (
