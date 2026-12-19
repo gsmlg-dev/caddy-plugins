@@ -197,9 +197,29 @@ a PAC `DIRECT` instruction bypasses it.
 
 ## PAC and routing
 
-Point a browser at `http://127.0.0.1:1080/` to use `proxy_pac`. It advertises
-`PROXY 127.0.0.1:3128` for matching hosts. Set `proxy "PROXY host:port"`
-inside `proxy_pac` to change the advertised directive.
+The [client example](examples/Caddyfile.client) serves three formats with
+one `proxy_pac` directive. Choose the URL your client supports.
+
+| URL | Format | Rules |
+| --- | --- | --- |
+| `http://127.0.0.1:1080/` | Browser PAC | JavaScript selects the advertised proxy or `DIRECT` for domains and IP networks |
+| `http://127.0.0.1:1080/auto-proxy` | AutoProxy 0.2.9 | Domain and TLD rules only. IP and CIDR rules are omitted |
+| `http://127.0.0.1:1080/yellow-dogxy` | YellowDogxy Conditions | Plain text with `!Ip:` and `!Suffix:` exceptions, then `Ip:` and `Suffix:` proxy rules for IPv4, IPv6 and domains |
+
+The two list paths are exact. Other paths, including `/proxy.pac`, still serve
+PAC. If you use a Caddy path matcher, allow the list paths you want to share.
+Keep the listener private because the lists expose your routing rules.
+
+PAC advertises `PROXY 127.0.0.1:3128` by default. Set `proxy "PROXY host:port"`
+inside `proxy_pac` to change it. For AutoProxy and YellowDogxy, select the
+proxy separately in the subscribing client. Neither list includes the proxy
+address. Both lists use UTF-8 text without Base64 encoding.
+
+For example, put `example.org` in `domains.txt` and `direct.example.org`
+in `noproxy.txt`. AutoProxy emits `@@||direct.example.org` before
+`||example.org`. YellowDogxy emits `!Suffix: direct.example.org` before
+`Suffix: example.org`. A custom `192.0.2.0/24` proxy rule also produces
+`Ip: 192.0.2.0/24` in YellowDogxy.
 
 By default every request explicitly sent to `proxy_client` goes upstream. To
 apply the PAC rules inside the relay too, add `pac_routing` inside
@@ -217,4 +237,6 @@ inherited issue; relay-side matching works independently.
 
 The relay, generated-PAC logic and rule snapshot are ported from
 [gsmlg-ci/proxy-server v0.1.5](https://github.com/gsmlg-ci/proxy-server/tree/17896166bae37145321e621d54a8dbe7a212e405).
+The AutoProxy and YellowDogxy generators are from
+[gsmlg-ci/proxy-server v0.1.7](https://github.com/gsmlg-ci/proxy-server/commit/10a4385190b3764c8de10fe186144a7ee2860912).
 See the [component licenses](../LICENSES.md).

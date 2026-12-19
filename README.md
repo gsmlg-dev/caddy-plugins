@@ -14,7 +14,7 @@ GSMLG's Caddy plugins, maintained in one Go module with independently selectable
 | Route53 | [dns/route53](dns/route53/) | `dns.providers.route53` | Route53 DNS provider for ACME DNS challenges |
 | IP Location | [ip-location](ip-location/) | `ip_location`, `http.handlers.ip_location` | Match and log client locations using a shared, automatically updated DB-IP database or a local MMDB |
 | Forward proxy | [forwardproxy](forwardproxy/) | `http.handlers.forward_proxy` | Authenticated forward proxy with HTTP/3 and HTTP/2, TLS SNI routing, and destination checks |
-| Proxy server | [proxy-server](proxy-server/) | `http.handlers.proxy_client`, `http.handlers.proxy_pac`, `http.handlers.proxy_server` | HTTP and CONNECT relay with trusted client CIDRs, destination policies, PAC rules, and a TLS SNI-selected remote proxy with HTTP/3 support |
+| Proxy server | [proxy-server](proxy-server/) | `http.handlers.proxy_client`, `http.handlers.proxy_pac`, `http.handlers.proxy_server` | HTTP and CONNECT relay with trusted client CIDRs, destination policies, [PAC, AutoProxy and YellowDogxy](proxy-server/#pac-and-routing), and a TLS SNI-selected remote proxy with HTTP/3 support |
 | VPN | [vpn](vpn/) | `vpn`, `http.handlers.vpn`, `caddy.packetconns.vpn` | Authenticated L3 VPN and TCP/UDP proxy, native QUIC DATAGRAM, HTTP/3 and HTTP/2 fallback, Go and Rust clients |
 
 Each plugin can be selected separately. The [all](all/) package imports all ten.

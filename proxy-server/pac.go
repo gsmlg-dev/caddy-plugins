@@ -31,8 +31,8 @@ func init() {
 	httpcaddyfile.RegisterDirectiveOrder("proxy_pac", httpcaddyfile.Before, "respond")
 }
 
-// PAC serves a browser proxy auto-configuration file generated from the same
-// rules that the local forward proxy uses for its routing decisions.
+// PAC serves browser PAC, AutoProxy and YellowDogxy lists generated from the
+// same rules that the local forward proxy uses for its routing decisions.
 type PAC struct {
 	Proxy   string `json:"proxy,omitempty"`
 	GFWList string `json:"gfwlist,omitempty"`
@@ -47,19 +47,30 @@ func (PAC) CaddyModule() caddy.ModuleInfo {
 }
 
 func (p *PAC) Provision(caddy.Context) error {
-	p.rules = newRules(p.GFWList, p.Domains, p.NoProxy, p.Proxy)
+	directive := p.Proxy
+	if directive == "" {
+		directive = "PROXY 127.0.0.1:3128"
+	}
+	p.rules = newRules(p.GFWList, p.Domains, p.NoProxy, directive)
 	_, err := p.rules.ensureLoaded()
 	return err
 }
 
-func (p *PAC) ServeHTTP(w http.ResponseWriter, _ *http.Request, _ caddyhttp.Handler) error {
+func (p *PAC) ServeHTTP(w http.ResponseWriter, r *http.Request, _ caddyhttp.Handler) error {
 	entry, err := p.rules.ensureLoaded()
 	if err != nil {
 		return caddyhttp.Error(http.StatusInternalServerError, err)
 	}
-	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
-	w.Header().Set("Content-Length", strconv.Itoa(len(entry.body)))
-	_, err = w.Write(entry.body)
+	body, contentType := entry.body, "application/x-ns-proxy-autoconfig"
+	switch r.URL.Path {
+	case "/auto-proxy":
+		body, contentType = entry.autoProxy, "text/plain; charset=utf-8"
+	case "/yellow-dogxy":
+		body, contentType = entry.yellowDogxy, "text/plain; charset=utf-8"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	_, err = w.Write(body)
 	return err
 }
 
@@ -100,9 +111,11 @@ type rules struct {
 }
 
 type cachedPAC struct {
-	sources [3]fileStamp
-	body    []byte
-	matcher *proxy.DomainMatcher
+	sources     [3]fileStamp
+	body        []byte
+	autoProxy   []byte
+	yellowDogxy []byte
+	matcher     *proxy.DomainMatcher
 }
 
 type fileStamp struct {
@@ -120,9 +133,6 @@ func newRules(gfwlist, domains, noproxy, proxyDirective string) *rules {
 	}
 	if noproxy == "" {
 		noproxy = "noproxy.txt"
-	}
-	if proxyDirective == "" {
-		proxyDirective = "PROXY 127.0.0.1:3128"
 	}
 	return &rules{gfwlist: gfwlist, domains: domains, noproxy: noproxy, proxy: proxyDirective}
 }
@@ -168,12 +178,18 @@ func (s *rules) ensureLoaded() (*cachedPAC, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.cached = &cachedPAC{
+	entry := &cachedPAC{
 		sources: sources,
-		body:    []byte(pacgen.GeneratePACWithRules(direct, custom, gfw, s.proxy)),
 		matcher: proxy.NewRuleMatcher(direct.Domains, custom.Domains, gfw.Domains, direct.CIDRs, custom.CIDRs, gfw.CIDRs),
 	}
-	return s.cached, nil
+	// proxy_client passes an empty directive and only needs the matcher.
+	if s.proxy != "" {
+		entry.body = []byte(pacgen.GeneratePACWithRules(direct, custom, gfw, s.proxy))
+		entry.autoProxy = []byte(pacgen.GenerateAutoProxyWithRules(direct, custom, gfw))
+		entry.yellowDogxy = []byte(pacgen.GenerateYellowDogxyWithRules(direct, custom, gfw))
+	}
+	s.cached = entry
+	return entry, nil
 }
 
 func readCustomRules(path string) (pacgen.RuleSet, error) {
