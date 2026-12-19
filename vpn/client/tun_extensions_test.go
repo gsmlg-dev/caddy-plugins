@@ -220,6 +220,145 @@ func (s *leasedTUNTestSession) Info() protocol.Reply {
 	return info
 }
 
+func TestIdlePrimaryRecoversWithoutReplacingDevice(t *testing.T) {
+	for _, mode := range []string{"embedded", "dhcp", "standalone-static"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, host, first, peer := newTUNTestClient(t, "127.0.0.1:443")
+				c.KeepPrimaryAlive = mode == "embedded"
+				c.primary = "fast"
+				if mode == "dhcp" {
+					c.sessions[c.primary] = &leasedTUNTestSession{first}
+				}
+				f := newTUNForwarder(c)
+				c.tunForwarder = f
+				conn, recovered := device.Pipe(1)
+				defer recovered.Close()
+				var attempts atomic.Int32
+				f.dial = func(context.Context, Remote, string, string, int) (PacketSession, error) {
+					if attempts.Add(1) == 1 {
+						return nil, &BeforeOpenError{Err: context.DeadlineExceeded}
+					}
+					return &tunTestSession{PacketConn: conn, addresses: first.addresses}, nil
+				}
+				s := c.sessions[c.primary]
+				active := func() bool {
+					c.tunMu.Lock()
+					defer c.tunMu.Unlock()
+					return c.sessions[c.primary] != nil
+				}
+				f.launch(f.maintainPrimary)
+				f.launch(func() { c.readTunnel(c.primary, s) })
+				f.launch(c.routePackets)
+				_ = peer.Close()
+				synctest.Wait()
+				if active() || attempts.Load() != 0 {
+					t.Fatal("lost primary was not retired before backoff")
+				}
+				if mode == "standalone-static" {
+					time.Sleep(time.Minute)
+					if attempts.Load() != 0 {
+						t.Fatal("standalone static client should reconnect on demand")
+					}
+					return
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if attempts.Load() != 1 || active() {
+					t.Fatal("expected one failed reconnect during the outage")
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				if attempts.Load() != 2 || !active() {
+					t.Fatal("idle primary did not recover after backoff")
+				}
+				// A late read from the old generation must not retire the new session.
+				c.readTunnel(c.primary, s)
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				packet := tunTestPacket(t, "198.51.100.1", 1234)
+				ctx, cancel := context.WithTimeout(c.ctx, time.Second)
+				defer cancel()
+				if err := host.WritePacket(ctx, packet); err != nil {
+					t.Fatal(err)
+				}
+				got, err := recovered.ReadPacket(ctx)
+				if err != nil || !bytes.Equal(got, packet) || attempts.Load() != 2 {
+					t.Fatalf("recovered session did not forward through the original device: %v, attempts=%d", err, attempts.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestPrimaryMaintenanceStopsOnTerminalOpenOrShutdown(t *testing.T) {
+	for _, failure := range []error{ErrTerminalOpen, &BeforeOpenError{Err: context.DeadlineExceeded}} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, _, first, peer := newTUNTestClient(t, "127.0.0.1:443")
+				c.primary, c.KeepPrimaryAlive = "fast", true
+				f := newTUNForwarder(c)
+				c.tunForwarder = f
+				var attempts atomic.Int32
+				f.dial = func(context.Context, Remote, string, string, int) (PacketSession, error) {
+					attempts.Add(1)
+					return nil, failure
+				}
+				f.launch(f.maintainPrimary)
+				f.launch(func() { c.readTunnel(c.primary, first) })
+				_ = peer.Close()
+				synctest.Wait()
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if errors.Is(failure, ErrTerminalOpen) {
+					time.Sleep(time.Minute)
+					synctest.Wait()
+				}
+				start := time.Now()
+				if err := c.Close(); err != nil || !time.Now().Equal(start) {
+					t.Fatalf("shutdown waited on reconnect: %v", err)
+				}
+				time.Sleep(time.Minute)
+				if attempts.Load() != 1 {
+					t.Fatalf("unexpected automatic replay: %d attempts", attempts.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestIdleReconnectDoesNotReplayTerminalPacketOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, first, peer := newTUNTestClient(t, "127.0.0.1:443")
+		c.primary, c.KeepPrimaryAlive = "fast", true
+		f := newTUNForwarder(c)
+		c.tunForwarder = f
+		var attempts atomic.Int32
+		f.dial = func(context.Context, Remote, string, string, int) (PacketSession, error) {
+			attempts.Add(1)
+			return nil, ErrTerminalOpen
+		}
+		f.launch(f.maintainPrimary)
+		f.launch(func() { c.readTunnel(c.primary, first) })
+		_ = peer.Close()
+		synctest.Wait()
+		// New traffic arrives before the idle reconnect timer expires.
+		packet := tunTestPacket(t, "198.51.100.1", 1234)
+		if !f.enqueue(packet, tunTestBinding(c, c.primary, packet)) {
+			t.Fatal("packet rejected before setup")
+		}
+		synctest.Wait()
+		if attempts.Load() != 1 || c.dropped.Load() != 1 {
+			t.Fatal("packet did not trigger a single failed Open")
+		}
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		if attempts.Load() != 1 {
+			t.Fatalf("background maintenance replayed a refused or ambiguous Open: %d attempts", attempts.Load())
+		}
+	})
+}
+
 func TestTUNQueuedOldLeaseSourceCannotEnterRenewedPrimary(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, _, _, _ := newTUNTestClient(t, "127.0.0.1:443")

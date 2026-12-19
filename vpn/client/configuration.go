@@ -128,18 +128,34 @@ func (c *Client) rollbackPrimary(previous device.Config, cause error) error {
 	return cause
 }
 
-// A renewed route may be the only path generating TUN traffic. A dynamic
-// primary must be able to reconnect even when there are no packets to send.
-func (c *Client) reconnectPrimary(name string) {
-	for delay := time.Second; ; delay = min(delay*2, 30*time.Second) {
+// Only one maintenance loop runs per TUN. A lost DHCP lease may have been
+// the only source of traffic. Embedders can also keep a static primary up
+// while idle. Packet-driven setup uses the same per-outbound worker.
+func (f *tunForwarder) maintainPrimary() {
+	name := f.client.primary
+	for {
 		select {
-		case <-c.ctx.Done():
+		case <-f.ctx.Done():
 			return
-		case <-time.After(delay):
+		case <-f.primaryLost:
 		}
-		if _, err := c.session(name); err == nil {
-			return
-		} else if c.ctx.Err() == nil {
+		for delay := time.Second; ; delay = min(delay*2, 30*time.Second) {
+			select {
+			case <-f.ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			_, err := f.client.session(name)
+			if f.ctx.Err() != nil {
+				return
+			}
+			if err == nil {
+				break
+			}
+			if errors.Is(err, ErrTerminalOpen) {
+				slog.Error("VPN primary reconnect stopped after terminal tunnel error", "outbound", name)
+				break
+			}
 			slog.Warn("VPN primary reconnect failed", "outbound", name, "error", err)
 		}
 	}

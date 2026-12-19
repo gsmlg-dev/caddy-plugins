@@ -89,6 +89,10 @@ type Client struct {
 	packetsIn      atomic.Uint64
 	packetsOut     atomic.Uint64
 	dropped        atomic.Uint64
+
+	// KeepPrimaryAlive requests background reconnection even for a static
+	// primary with no outgoing traffic. Set it before Start when embedding.
+	KeepPrimaryAlive bool
 }
 
 // New validates and compiles the configuration without opening network sockets.

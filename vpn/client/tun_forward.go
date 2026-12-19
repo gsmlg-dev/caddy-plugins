@@ -36,6 +36,8 @@ type tunForwarder struct {
 	stopped bool
 	wg      sync.WaitGroup
 	dial    func(context.Context, Remote, string, string, int) (PacketSession, error)
+
+	primaryLost chan struct{}
 }
 
 type tunOutboundWorker struct {
@@ -43,6 +45,10 @@ type tunOutboundWorker struct {
 	name      string
 	queue     chan queuedTUNPacket
 	connect   chan chan tunConnectionResult
+
+	// A pending maintenance request must observe a terminal result from
+	// packet-driven setup. Only new traffic may initiate a fresh attempt.
+	terminalOpen bool
 }
 
 type tunConnectionResult struct {
@@ -52,7 +58,10 @@ type tunConnectionResult struct {
 
 func newTUNForwarder(c *Client) *tunForwarder {
 	ctx, cancel := context.WithCancel(c.ctx)
-	return &tunForwarder{client: c, ctx: ctx, cancel: cancel, workers: make(map[string]*tunOutboundWorker)}
+	return &tunForwarder{
+		client: c, ctx: ctx, cancel: cancel,
+		workers: make(map[string]*tunOutboundWorker), primaryLost: make(chan struct{}, 1),
+	}
 }
 
 // worker requires mu and admits at most one forwarding/dialing worker per exit.
@@ -196,10 +205,12 @@ func (w *tunOutboundWorker) run() {
 			s := c.sessions[w.name]
 			c.tunMu.Unlock()
 			var err error
-			if s == nil && f.ctx.Err() == nil {
-				s, err = w.dial()
-			} else if f.ctx.Err() != nil {
+			if f.ctx.Err() != nil {
 				err = f.ctx.Err()
+			} else if s == nil && w.terminalOpen {
+				err = ErrTerminalOpen
+			} else if s == nil {
+				s, err = w.dial()
 			}
 			if err != nil {
 				// Packets queued during this proactive attempt share its
@@ -283,6 +294,7 @@ func (w *tunOutboundWorker) dial() (PacketSession, error) {
 	}
 	timerMu.Unlock()
 	timer.Stop()
+	w.terminalOpen = errors.Is(err, ErrTerminalOpen)
 	if err != nil {
 		cancel()
 		if s != nil {

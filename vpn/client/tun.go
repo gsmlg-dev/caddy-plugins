@@ -70,6 +70,10 @@ func (c *Client) recordTunnelDial(name string, err error) {
 	}
 }
 
+// ErrTerminalOpen tells an embedding service not to restart the client and
+// inadvertently replay a refused or indeterminate Open on a different exit.
+var ErrTerminalOpen = errors.New("tunnel Open must not be retried")
+
 func (c *Client) dialTunnel(ctx context.Context, name string) (*tunSession, error) {
 	r := c.cfg.Outbounds[name]
 	events, err := c.hooks.Reserve(name, r.OnConnect, r.OnDisconnect)
@@ -79,7 +83,18 @@ func (c *Client) dialTunnel(ctx context.Context, name string) (*tunSession, erro
 	session, err := dialPacket(ctx, r, "ip", "", c.cfg.TUN.MTU, r.MDNS)
 	if err != nil {
 		events.End("local_close")
-		return nil, err
+		var unavailable *BeforeOpenError
+		var remote *protocol.RemoteError
+		switch {
+		case errors.As(err, &unavailable):
+			return nil, err
+		case errors.As(err, &remote) && remote.Code == "lease_unavailable":
+			// The gateway explicitly declined the lease. Keep its arbitrary
+			// message out of retry logs.
+			return nil, &protocol.RemoteError{Code: remote.Code, Message: "DHCPv4 lease unavailable"}
+		default:
+			return nil, fmt.Errorf("%w: %w", ErrTerminalOpen, err)
+		}
 	}
 	return &tunSession{packetSession: session, events: events}, nil
 }
@@ -179,6 +194,7 @@ func (c *Client) startTUN() error {
 	c.recordTunnelDial(name, nil)
 	forwarder := newTUNForwarder(c)
 	c.tunForwarder = forwarder
+	forwarder.launch(forwarder.maintainPrimary)
 	if c.direct != nil {
 		session := &localPacketSession{PacketConn: c.direct, cfg: *c.cfg.DirectDevice}
 		c.tunMu.Lock()
@@ -205,7 +221,7 @@ func splitDefaults(routes []string) []string {
 	return out
 }
 
-// session asks the outbound's worker to reconnect a dynamic primary even
+// session asks the outbound's worker to reconnect a primary even
 // when there is no traffic. Packet routing uses the same worker and dial.
 func (c *Client) session(name string) (PacketSession, error) {
 	if err := c.ctx.Err(); err != nil {
@@ -281,8 +297,9 @@ func (c *Client) readTunnel(name string, s PacketSession) {
 		if err != nil {
 			c.tunMu.Lock()
 			retired := c.sessions[name] == s
+			dynamic := retired && name != "direct" && slices.Contains(s.Info().Capabilities, "dhcpv4")
 			if retired {
-				if c.ctx.Err() == nil && name != "direct" && !slices.Contains(s.Info().Capabilities, "dhcpv4") {
+				if c.ctx.Err() == nil && name != "direct" && !dynamic {
 					c.recordHealth(name, err, 0)
 				}
 				reason := hooks.Reason(err)
@@ -299,8 +316,11 @@ func (c *Client) readTunnel(name string, s PacketSession) {
 			}
 			c.tunMu.Unlock()
 			_ = s.Close()
-			if retired && c.ctx.Err() == nil && name == c.primary && slices.Contains(s.Info().Capabilities, "dhcpv4") {
-				c.tunForwarder.launch(func() { c.reconnectPrimary(name) })
+			if retired && c.ctx.Err() == nil && name == c.primary && (c.KeepPrimaryAlive || dynamic) {
+				select {
+				case c.tunForwarder.primaryLost <- struct{}{}:
+				default:
+				}
 			}
 			if name == "direct" && c.ctx.Err() == nil {
 				c.fail(err)
