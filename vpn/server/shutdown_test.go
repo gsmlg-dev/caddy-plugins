@@ -46,6 +46,7 @@ func TestPacketHTTPResponseCancellation(t *testing.T) {
 				request.Header.Set("Authorization", "Bearer "+testConfig().Identities["alice"].Token)
 				response := newBlockedResponse(phase == "headers")
 				response.block.Store(phase == "configuration")
+				wrapped := &httpDeadlineWrapper{blockedResponse: response}
 				served := make(chan struct{})
 				t.Cleanup(func() {
 					cancel()
@@ -54,7 +55,7 @@ func TestPacketHTTPResponseCancellation(t *testing.T) {
 					_ = b.Close()
 					_ = engine.Close()
 				})
-				go func() { defer close(served); engine.ServeHTTP(response, request) }()
+				go func() { defer close(served); engine.ServeHTTP(wrapped, request) }()
 				waitPacketHTTP(t, backendCreated, "packet backend creation")
 				waitPacketHTTP(t, response.headerWritten, "HTTP status")
 				if response.status != http.StatusOK {
@@ -95,6 +96,10 @@ func TestPacketHTTPResponseCancellation(t *testing.T) {
 				}
 				waitPacketHTTP(t, served, "handler exit after "+reason)
 				waitPacketHTTP(t, backendClosed, "backend release")
+				if wrapped.deadlines.Load() != 0 || response.writeDeadlines.Load() != 1 || response.readDeadlines.Load() != 1 {
+					t.Fatalf("cancellation deadlines on wrapper/write/read = %d/%d/%d, want 0/1/1",
+						wrapped.deadlines.Load(), response.writeDeadlines.Load(), response.readDeadlines.Load())
+				}
 				if reason == "engine_close" {
 					waitPacketHTTP(t, closed, "engine shutdown")
 				}
@@ -117,7 +122,26 @@ func waitPacketHTTP(t *testing.T, done <-chan struct{}, description string) {
 	}
 }
 
+// Like Caddy's idle timeout middleware, this writer keeps handler-owned
+// deadline state. Cancellation must interrupt the stream below it.
+type httpDeadlineWrapper struct {
+	*blockedResponse
+	deadlines atomic.Int32
+}
+
+func (w *httpDeadlineWrapper) Unwrap() http.ResponseWriter { return w.blockedResponse }
+func (w *httpDeadlineWrapper) SetWriteDeadline(deadline time.Time) error {
+	w.deadlines.Add(1)
+	return w.blockedResponse.SetWriteDeadline(deadline)
+}
+func (w *httpDeadlineWrapper) SetReadDeadline(deadline time.Time) error {
+	w.deadlines.Add(1)
+	return w.blockedResponse.SetReadDeadline(deadline)
+}
+
 type blockedResponse struct {
+	writeDeadlines, readDeadlines atomic.Int32
+
 	headers                   http.Header
 	headerWritten, configured chan struct{}
 	writing, deadline         chan struct{}
@@ -181,7 +205,15 @@ func (w *blockedResponse) Write(p []byte) (int, error) {
 }
 func (w *blockedResponse) SetWriteDeadline(deadline time.Time) error {
 	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		w.writeDeadlines.Add(1)
 		w.deadlineOnce.Do(func() { close(w.deadline) })
+	}
+	return nil
+}
+
+func (w *blockedResponse) SetReadDeadline(deadline time.Time) error {
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		w.readDeadlines.Add(1)
 	}
 	return nil
 }

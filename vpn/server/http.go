@@ -40,15 +40,20 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, releaseRequest := e.requestContext(r.Context())
 	defer releaseRequest()
 	r = r.WithContext(ctx)
-	// Canceling a derived request context alone does not interrupt net/http's
-	// flow-controlled response writes. Deadlines ensure shutdown and policy
-	// revocation can also release an H2 peer that stops reading its response.
+	// The request and its packet association can be canceled together.
+	// Interrupt flow-controlled I/O once, directly on the underlying stream.
+	// Caddy's idle timeout wrapper updates handler-owned state during writes
+	// and flushes, so a cancellation goroutine must not mutate that state.
+	controller := http.NewResponseController(unwrap(w))
+	interrupt := sync.OnceFunc(func() {
+		now := time.Now()
+		_ = controller.SetWriteDeadline(now)
+		_ = controller.SetReadDeadline(now)
+	})
 	deadlineDone := make(chan struct{})
 	stopDeadline := context.AfterFunc(ctx, func() {
 		defer close(deadlineDone)
-		controller := http.NewResponseController(w)
-		_ = controller.SetWriteDeadline(time.Now())
-		_ = controller.SetReadDeadline(time.Now())
+		interrupt()
 	})
 	defer func() {
 		if !stopDeadline() {
@@ -168,9 +173,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer close(packetDeadlineDone)
 		// Packet upload EOF ends the whole association. Interrupt both
 		// directions before waiting for any flow-controlled output to finish.
-		controller := http.NewResponseController(w)
-		_ = controller.SetWriteDeadline(time.Now())
-		_ = controller.SetReadDeadline(time.Now())
+		interrupt()
 		_ = a.end(hooks.Reason(context.Cause(ctx)))
 		_ = r.Body.Close()
 	})
