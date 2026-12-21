@@ -92,33 +92,7 @@ func startEndpoint(t *testing.T, withUDP bool) client.Remote {
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine.BackendFactory = func(ctx context.Context, _ string, _ device.Config) (device.PacketConn, error) {
-		a, b := device.Pipe(32)
-		go func() {
-			defer b.Close()
-			for {
-				packet, err := b.ReadPacket(ctx)
-				if err != nil {
-					return
-				}
-				p, err := protocol.ParseIPPacket(packet)
-				if err != nil {
-					return
-				}
-				packet, err = protocol.UpdateIPAddresses(packet, p.DstIP, p.SrcIP)
-				if err != nil {
-					return
-				}
-				offset := p.HeaderLength
-				packet[offset], packet[offset+2] = packet[offset+2], packet[offset]
-				packet[offset+1], packet[offset+3] = packet[offset+3], packet[offset+1]
-				if err = b.WritePacket(ctx, packet); err != nil {
-					return
-				}
-			}
-		}()
-		return a, nil
-	}
+	engine.BackendFactory = echoIPBackend
 	if err := engine.StartDevices(); err != nil {
 		t.Fatal(err)
 	}
@@ -136,6 +110,34 @@ func startEndpoint(t *testing.T, withUDP bool) client.Remote {
 	}
 	t.Cleanup(func() { _ = engine.Close(); httpServer.Close() })
 	return client.Remote{Address: httpServer.Listener.Addr().String(), ServerName: "vpn.test", Token: testToken, CAFile: ca, DialTimeoutMS: 3000}
+}
+
+func echoIPBackend(ctx context.Context, _ string, _ device.Config) (device.PacketConn, error) {
+	a, b := device.Pipe(32)
+	go func() {
+		defer b.Close()
+		for {
+			packet, err := b.ReadPacket(ctx)
+			if err != nil {
+				return
+			}
+			p, err := protocol.ParseIPPacket(packet)
+			if err != nil {
+				return
+			}
+			packet, err = protocol.UpdateIPAddresses(packet, p.DstIP, p.SrcIP)
+			if err != nil {
+				return
+			}
+			offset := p.HeaderLength
+			packet[offset], packet[offset+2] = packet[offset+2], packet[offset]
+			packet[offset+1], packet[offset+3] = packet[offset+3], packet[offset+1]
+			if err = b.WritePacket(ctx, packet); err != nil {
+				return
+			}
+		}
+	}()
+	return a, nil
 }
 
 func TestBlockedUDPUsesExplicitH2Fallback(t *testing.T) {

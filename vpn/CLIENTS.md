@@ -57,6 +57,11 @@ and Rust commands retain their own startup and exit behavior.
   cause and reload once with that client removed, then load it again. An
   unchanged client retains its current state across unrelated reloads.
 
+For a router that boots before the WAN is ready, load the site and all named
+clients in one configuration. Background startup is automatic. No extra
+switch or staged admin API calls are needed. Use a distinct TUN name and
+non-overlapping split routes for each managed client. The log entry
+`VPN client unavailable, retrying` includes the client name and `retry_in`.
 Check the named client's `VPN client ready` log for successful startup. Use
 `on_connect` and `on_disconnect` to track individual IP sessions. A successful
 `caddy validate` or HTTP response alone does not establish VPN connectivity.
@@ -365,6 +370,17 @@ with a default route and the test subnets free, run the device suite as root.
 
 ```sh
 VPN_PRIVILEGED_TUN=1 go test -count=1 -mod=readonly ./vpn/device ./vpn/client
+```
+
+On an isolated Linux or FreeBSD test system, also run the following as root
+with a built VPN-enabled Caddy. The test uses `10.254.226.0/30` and
+`10.254.227.0/30` for two temporary TUNs and loopback for the gateways. It
+checks HTTP availability, automatic recovery, 1280-byte IP exchanges over H2,
+reload and interface removal. CI runs this in a fresh Linux network namespace.
+
+```sh
+GODEBUG=http2xconnect=1 VPN_PRIVILEGED_TUN=1 VPN_CADDY_BINARY="$PWD/bin/caddy-vpn" \
+  go test -mod=readonly -count=1 -run '^TestCaddyBinaryOfflineTUNRecovery$' ./vpn/integration
 ```
 
 Performance, sustained production load, arbitrary

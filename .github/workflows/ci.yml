@@ -57,6 +57,15 @@ jobs:
         run: ./scripts/check-builds.sh
       - name: Exercise assembled Caddy and reload
         run: VPN_CADDY_BINARY="$PWD/bin/caddy-vpn" go test -mod=readonly -race -count=1 -v ./vpn/integration
+      - name: Recover an offline client alongside an active TUN and HTTP site
+        run: |
+          go test -mod=readonly -c -o "$RUNNER_TEMP/integration.test" ./vpn/integration
+          sudo unshare --net sh -ec '
+            ip link set lo up
+            ip route add 127.0.0.1/32 dev lo
+            export GODEBUG=http2xconnect=1 VPN_PRIVILEGED_TUN=1 VPN_CADDY_BINARY="$1"
+            exec "$2" -test.run "^TestCaddyBinaryOfflineTUNRecovery$" -test.v
+          ' sh "$PWD/bin/caddy-vpn" "$RUNNER_TEMP/integration.test"
 
   vpn-go127:
     runs-on: ubuntu-latest
@@ -102,7 +111,7 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           go build -mod=readonly -o "$RUNNER_TEMP/caddy-vpn-client" ./cmd/caddy-vpn-client
-          go test -mod=readonly -c -o "$RUNNER_TEMP/" ./vpn/client ./vpn/device
+          go test -mod=readonly -c -o "$RUNNER_TEMP/" ./vpn/client ./vpn/device ./vpn/integration
       - name: Go and Rust transport interoperability
         env:
           VPN_RUST_CLIENT: ${{ github.workspace }}/rust/target/debug/gsmlg-vpn
