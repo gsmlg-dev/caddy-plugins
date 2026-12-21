@@ -44,8 +44,8 @@ This repository is public. Remote builds do not require GitHub credentials or
 Select a plugin, several plugins with repeated `--with`, or the aggregate package:
 
 ```sh
-xcaddy build v2.11.9 --with github.com/gsmlg-dev/caddy-plugins/adminui@v0.3.0
-xcaddy build v2.11.9 --with github.com/gsmlg-dev/caddy-plugins/all@v0.3.0
+xcaddy build v2.11.9 --with github.com/gsmlg-dev/caddy-plugins/adminui@v0.4.0
+xcaddy build v2.11.9 --with github.com/gsmlg-dev/caddy-plugins/all@v0.4.0
 ```
 
 For development, run from the repository root and replace the **root module**:
@@ -94,10 +94,10 @@ buildable at migration time. The original IP Location draft is preserved under
 
 ## Releases
 
-Repository-level tags such as [v0.3.0](https://github.com/gsmlg-dev/caddy-plugins/releases/tag/v0.3.0)
+Repository-level tags such as [v0.4.0](https://github.com/gsmlg-dev/caddy-plugins/releases/tag/v0.4.0)
 version the entire Go module. The release workflow checks the local source
 before tagging, then builds the archives from the published module. Run
-`./scripts/check-builds.sh v0.3.0` to verify the tagged builds and their
+`./scripts/check-builds.sh v0.4.0` to verify the tagged builds and their
 embedded plugin version. Omit the version to test the local checkout.
 
 ## Licenses
