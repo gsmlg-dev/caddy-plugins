@@ -217,6 +217,12 @@ sent on a reliable stream. The H2 transport is explicitly reported as a Capsule
 fallback. Reconnection can restore service for subsequent flows; it does not
 guarantee that established TCP connections survive an address/transport change.
 
+The default Go 1.26 and 1.27 client builds both support `h2-capsule` without
+extra build tags. On Go 1.27 the IP and UDP client checks the gateway's
+Extended CONNECT setting before sending credentials on a dedicated HTTP/2
+connection. A missing reply after CONNECT never triggers a second attempt
+over another transport.
+
 On the **Caddy server**, Go's Extended CONNECT implementation requires the
 process to start with `GODEBUG=http2xconnect=1` for CONNECT-IP/CONNECT-UDP over
 H2. Setting the variable after process initialization is insufficient. The

@@ -121,8 +121,36 @@ type connection struct {
 	q           *quic.Conn
 	h3          *http3.ClientConn
 	h3Transport *http3.Transport
-	h2          *http2.ClientConn
+	h2          h2Client
 	tcp         net.Conn
+}
+
+// Each HTTP/2 connection carries exactly one association. The upload remains
+// open while the caller reads the response, including after a TCP target FIN.
+type h2Client interface {
+	io.Closer
+	open(*http.Request) (*http.Response, io.WriteCloser, error)
+}
+
+type standardH2 struct{ *http2.ClientConn }
+
+func newStandardH2(conn net.Conn) (h2Client, error) {
+	cc, err := (&http2.Transport{}).NewClientConn(conn)
+	if err != nil {
+		return nil, err
+	}
+	return standardH2{cc}, nil
+}
+
+func (c standardH2) open(req *http.Request) (*http.Response, io.WriteCloser, error) {
+	if req.Proto != "" {
+		req.Header.Set(":protocol", req.Proto)
+	}
+	req.Proto = "HTTP/2.0"
+	rd, wr := io.Pipe()
+	req.Body = rd
+	resp, err := c.RoundTrip(req)
+	return resp, wr, err
 }
 
 // BeforeOpenError means transport establishment failed before an authenticated
@@ -147,7 +175,7 @@ func (c *connection) close() error {
 
 // connect selects a transport before any authenticated Open or CONNECT is sent.
 // Once a flow request is sent it is never replayed on another transport.
-func connect(ctx context.Context, r Remote, tc *tls.Config) (*connection, error) {
+func connect(ctx context.Context, r Remote, tc *tls.Config, mode string) (*connection, error) {
 	var failures []error
 	for _, p := range r.Protocols {
 		if err := ctx.Err(); err != nil {
@@ -165,8 +193,10 @@ func connect(ctx context.Context, r Remote, tc *tls.Config) (*connection, error)
 				c.tcp = raw
 				if raw.(*tls.Conn).ConnectionState().NegotiatedProtocol != "h2" {
 					err = errors.New("peer did not negotiate h2")
+				} else if mode == "tcp" {
+					c.h2, err = newStandardH2(raw)
 				} else {
-					c.h2, err = (&http2.Transport{}).NewClientConn(raw)
+					c.h2, err = newPacketH2(dialCtx, raw)
 				}
 			}
 		} else {
@@ -280,7 +310,7 @@ func dialPacket(ctx context.Context, remote Remote, mode, target string, mtu int
 		return nil, err
 	}
 	o.Token = r.Token
-	c, err := connect(ctx, r, tc)
+	c, err := connect(ctx, r, tc, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -730,14 +760,7 @@ func openHTTP(ctx context.Context, c *connection, r Remote, o protocol.Open) (*h
 			resp, err = s.h3.ReadResponse()
 		}
 	} else {
-		if req.Proto != "" {
-			req.Header.Set(":protocol", req.Proto)
-		}
-		req.Proto = "HTTP/2.0"
-		rd, wr := io.Pipe()
-		s.writer = wr
-		req.Body = rd
-		resp, err = c.h2.RoundTrip(req)
+		resp, s.writer, err = c.h2.open(req)
 	}
 	if err != nil {
 		return nil, protocol.Reply{}, err
@@ -783,7 +806,7 @@ func DialTCP(ctx context.Context, remote Remote, target string) (net.Conn, error
 		return nil, err
 	}
 	o.Token = r.Token
-	c, err := connect(ctx, r, tc)
+	c, err := connect(ctx, r, tc, o.Mode)
 	if err != nil {
 		return nil, err
 	}
