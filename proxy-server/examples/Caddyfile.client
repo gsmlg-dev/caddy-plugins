@@ -8,14 +8,10 @@
 
 http://:3128 {
 	bind 127.0.0.1
+	# The same port serves /pac, /auto-proxy and /yellow-dogxy.
 	proxy_client {
 		upstream https://proxy.example.com:443
 		protocol h3 h2
 		basic_auth {env.PROXY_USER} {env.PROXY_PASSWORD}
 	}
-}
-
-http://:1080 {
-	bind 127.0.0.1
-	proxy_pac
 }

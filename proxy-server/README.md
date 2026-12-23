@@ -146,8 +146,9 @@ An explicit list **replaces** the loopback default. Include `127.0.0.0/8`
 and `::1/128` to keep local access and bind the corresponding addresses
 if needed. IPv4-mapped IPv6 addresses match their IPv4 equivalents.
 The relay checks the TCP peer and ignores forwarding headers for this
-decision. A denied proxy request receives 403 before any routing or dial.
-Ordinary site requests and `proxy_pac` need their own access controls.
+decision. A denied proxy request or [PAC download](#pac-and-routing) receives
+403 before any rule lookup or dial. Ordinary site requests and standalone
+`proxy_pac` handlers need their own access controls.
 
 `basic_auth` authenticates the relay to its upstream. Every allowed peer
 can use that identity and, with `pac_routing` enabled, can reach destinations
@@ -197,23 +198,26 @@ a PAC `DIRECT` instruction bypasses it.
 
 ## PAC and routing
 
-The [client example](examples/Caddyfile.client) serves three formats with
-one `proxy_pac` directive. Choose the URL your client supports.
+`proxy_client` serves all three formats on the proxy port by default. With the
+[client example](examples/Caddyfile.client), use one of these URLs directly.
 
 | URL | Format | Rules |
 | --- | --- | --- |
-| `http://127.0.0.1:1080/` | Browser PAC | JavaScript selects the advertised proxy or `DIRECT` for domains and IP networks |
-| `http://127.0.0.1:1080/auto-proxy` | AutoProxy 0.2.9 | Domain and TLD rules only. IP and CIDR rules are omitted |
-| `http://127.0.0.1:1080/yellow-dogxy` | YellowDogxy Conditions | Plain text with `!Ip:` and `!Suffix:` exceptions, then `Ip:` and `Suffix:` proxy rules for IPv4, IPv6 and domains |
+| `http://localhost:3128/pac` | Browser PAC | JavaScript selects the advertised proxy or `DIRECT` for domains and IP networks |
+| `http://localhost:3128/auto-proxy` | AutoProxy 0.2.9 | Domain and TLD rules only. IP and CIDR rules are omitted |
+| `http://localhost:3128/yellow-dogxy` | YellowDogxy Conditions | Plain text with `!Ip:` and `!Suffix:` exceptions, then `Ip:` and `Suffix:` proxy rules for IPv4, IPv6 and domains |
 
-The two list paths are exact. Other paths, including `/proxy.pac`, still serve
-PAC. If you use a Caddy path matcher, allow the list paths you want to share.
-Keep the listener private because the lists expose your routing rules.
+Only direct GET and HEAD requests to these exact paths select a file. Query
+strings are allowed. Other site requests pass to the next handler. Requests
+sent through the proxy with an absolute URL such as `http://example.org/pac`
+still go to that destination. All three downloads follow `trusted_clients`.
 
-PAC advertises `PROXY 127.0.0.1:3128` by default. Set `proxy "PROXY host:port"`
-inside `proxy_pac` to change it. For AutoProxy and YellowDogxy, select the
-proxy separately in the subscribing client. Neither list includes the proxy
-address. Both lists use UTF-8 text without Base64 encoding.
+The browser PAC advertises the local IP and port that accepted the request,
+for example `PROXY 127.0.0.1:3128`. If clients need a different address, set
+`pac_proxy "PROXY gateway.example.com:3128"` inside `proxy_client` or set
+`"pac_proxy": "PROXY gateway.example.com:3128"` in JSON. For AutoProxy and
+YellowDogxy, select the proxy separately in the subscribing client. Both
+lists use UTF-8 text without Base64 encoding.
 
 For example, put `example.org` in `domains.txt` and `direct.example.org`
 in `noproxy.txt`. AutoProxy emits `@@||direct.example.org` before
@@ -221,13 +225,18 @@ in `noproxy.txt`. AutoProxy emits `@@||direct.example.org` before
 `Suffix: example.org`. A custom `192.0.2.0/24` proxy rule also produces
 `Ip: 192.0.2.0/24` in YellowDogxy.
 
-By default every request explicitly sent to `proxy_client` goes upstream. To
-apply the PAC rules inside the relay too, add `pac_routing` inside
-`proxy_client`. Both handlers accept `gfwlist`, `domains` and `noproxy` file
-paths. Defaults are `gfwlist.txt`, `domains.txt` and `noproxy.txt` in the
-working directory. A missing default gfwlist uses the embedded copy, and the
-two custom lists are optional. Changed rule files are reloaded on use. Use
-the same file paths in both handlers to keep their routing decisions aligned.
+By default the relay sends all proxied requests upstream. Add `pac_routing`
+inside `proxy_client` to route them using the same rules as the downloads.
+The `gfwlist`, `domains` and `noproxy` paths default to `gfwlist.txt`,
+`domains.txt` and `noproxy.txt` in the working directory. A missing default
+gfwlist uses the embedded copy, and the two custom lists are optional.
+Changed rule files are reloaded on use.
+
+For a separate listener, the standalone `proxy_pac` directive still accepts
+the same rule paths and `proxy "PROXY host:port"` (default
+`PROXY 127.0.0.1:3128`). It serves the two lists on their exact paths and
+browser PAC on all other paths, including `/` and `/proxy.pac`. Restrict
+access separately because the files expose your routing rules.
 
 The no-proxy list takes priority, followed by custom proxy rules, gfwlist,
 then direct access. Domain suffixes, TLDs and IP/CIDR custom rules are

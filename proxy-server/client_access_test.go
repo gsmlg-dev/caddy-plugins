@@ -82,15 +82,20 @@ func TestProxyClientPeerPolicy(t *testing.T) {
 }
 
 func TestProxyClientLeavesOriginRequestsAlone(t *testing.T) {
-	r := httptest.NewRequest(http.MethodGet, "/proxy.pac", nil)
-	r.RemoteAddr = "192.0.2.4:8080"
 	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	})
-	w := httptest.NewRecorder()
-	if err := new(Client).ServeHTTP(w, r, next); err != nil || w.Code != http.StatusNoContent {
-		t.Fatalf("non-proxy request did not reach the next handler: status %d, error %v", w.Code, err)
+	for _, tc := range []struct{ method, path string }{
+		{"GET", "/"}, {"GET", "/proxy.pac"}, {"GET", "/pac/"}, {"GET", "/auto-proxy/"},
+		{"GET", "/other/yellow-dogxy"}, {"POST", "/pac"}, {"PUT", "/auto-proxy"},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, nil)
+		r.RemoteAddr = "192.0.2.4:8080"
+		w := httptest.NewRecorder()
+		if err := new(Client).ServeHTTP(w, r, next); err != nil || w.Code != http.StatusNoContent {
+			t.Errorf("%s %s did not reach the next handler: status %d, error %v", tc.method, tc.path, w.Code, err)
+		}
 	}
 }
 

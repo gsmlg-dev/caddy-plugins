@@ -47,7 +47,7 @@ func TestPACAndRelayReloadSameRules(t *testing.T) {
 	if err := p.Provision(caddy.Context{}); err != nil {
 		t.Fatal(err)
 	}
-	relayRules := newRules(p.GFWList, p.Domains, p.NoProxy, "")
+	relayRules := newRules(p.GFWList, p.Domains, p.NoProxy)
 	match := func(host string, wantUpstream bool, wantRule string) {
 		t.Helper()
 		upstream, rule, err := relayRules.MatchRoute(host)

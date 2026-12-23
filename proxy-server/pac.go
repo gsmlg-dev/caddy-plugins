@@ -17,7 +17,11 @@ import (
 	"github.com/gsmlg-dev/caddy-plugins/proxy-server/internal/proxy"
 )
 
-const defaultGFWListPath = "gfwlist.txt"
+const (
+	defaultGFWListPath = "gfwlist.txt"
+	autoProxyPath      = "/auto-proxy"
+	yellowDogxyPath    = "/yellow-dogxy"
+)
 
 //go:embed gfwlist.txt
 var embeddedGFWList []byte
@@ -47,29 +51,37 @@ func (PAC) CaddyModule() caddy.ModuleInfo {
 }
 
 func (p *PAC) Provision(caddy.Context) error {
-	directive := p.Proxy
-	if directive == "" {
-		directive = "PROXY 127.0.0.1:3128"
-	}
-	p.rules = newRules(p.GFWList, p.Domains, p.NoProxy, directive)
+	p.rules = newRules(p.GFWList, p.Domains, p.NoProxy)
 	_, err := p.rules.ensureLoaded()
 	return err
 }
 
 func (p *PAC) ServeHTTP(w http.ResponseWriter, r *http.Request, _ caddyhttp.Handler) error {
-	entry, err := p.rules.ensureLoaded()
+	return p.rules.serveFile(w, r, p.Proxy)
+}
+
+func isPACRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	switch r.URL.Path {
+	case "/pac", autoProxyPath, yellowDogxyPath:
+		return true
+	}
+	return false
+}
+
+func (s *rules) serveFile(w http.ResponseWriter, r *http.Request, directive string) error {
+	entry, err := s.ensureLoaded()
 	if err != nil {
 		return caddyhttp.Error(http.StatusInternalServerError, err)
 	}
-	body, contentType := entry.body, "application/x-ns-proxy-autoconfig"
-	switch r.URL.Path {
-	case "/auto-proxy":
-		body, contentType = entry.autoProxy, "text/plain; charset=utf-8"
-	case "/yellow-dogxy":
-		body, contentType = entry.yellowDogxy, "text/plain; charset=utf-8"
-	}
+	body, contentType := entry.file(r.URL.Path, directive)
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	if r.Method == http.MethodHead {
+		return nil
+	}
 	_, err = w.Write(body)
 	return err
 }
@@ -104,18 +116,50 @@ type rules struct {
 	gfwlist string
 	domains string
 	noproxy string
-	proxy   string
 
 	mu     sync.Mutex
 	cached *cachedPAC
 }
 
 type cachedPAC struct {
-	sources     [3]fileStamp
+	sources             [3]fileStamp
+	matcher             *proxy.DomainMatcher
+	direct, custom, gfw pacgen.RuleSet
+
+	mu          sync.Mutex
+	directive   string
 	body        []byte
 	autoProxy   []byte
 	yellowDogxy []byte
-	matcher     *proxy.DomainMatcher
+}
+
+// Render each format only on download. A handler can serve several listeners,
+// so keep just the most recent browser PAC and reuse both address-free lists.
+func (e *cachedPAC) file(path, directive string) ([]byte, string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	const listType = "text/plain; charset=utf-8"
+	switch path {
+	case autoProxyPath:
+		if e.autoProxy == nil {
+			e.autoProxy = []byte(pacgen.GenerateAutoProxyWithRules(e.direct, e.custom, e.gfw))
+		}
+		return e.autoProxy, listType
+	case yellowDogxyPath:
+		if e.yellowDogxy == nil {
+			e.yellowDogxy = []byte(pacgen.GenerateYellowDogxyWithRules(e.direct, e.custom, e.gfw))
+		}
+		return e.yellowDogxy, listType
+	default:
+		if directive == "" {
+			directive = "PROXY 127.0.0.1:3128"
+		}
+		if e.directive != directive {
+			e.body = []byte(pacgen.GeneratePACWithRules(e.direct, e.custom, e.gfw, directive))
+			e.directive = directive
+		}
+		return e.body, "application/x-ns-proxy-autoconfig"
+	}
 }
 
 type fileStamp struct {
@@ -124,7 +168,7 @@ type fileStamp struct {
 	size   int64
 }
 
-func newRules(gfwlist, domains, noproxy, proxyDirective string) *rules {
+func newRules(gfwlist, domains, noproxy string) *rules {
 	if gfwlist == "" {
 		gfwlist = defaultGFWListPath
 	}
@@ -134,7 +178,7 @@ func newRules(gfwlist, domains, noproxy, proxyDirective string) *rules {
 	if noproxy == "" {
 		noproxy = "noproxy.txt"
 	}
-	return &rules{gfwlist: gfwlist, domains: domains, noproxy: noproxy, proxy: proxyDirective}
+	return &rules{gfwlist: gfwlist, domains: domains, noproxy: noproxy}
 }
 
 // ensureLoaded rechecks source metadata on use, so creating, updating or
@@ -181,12 +225,9 @@ func (s *rules) ensureLoaded() (*cachedPAC, error) {
 	entry := &cachedPAC{
 		sources: sources,
 		matcher: proxy.NewRuleMatcher(direct.Domains, custom.Domains, gfw.Domains, direct.CIDRs, custom.CIDRs, gfw.CIDRs),
-	}
-	// proxy_client passes an empty directive and only needs the matcher.
-	if s.proxy != "" {
-		entry.body = []byte(pacgen.GeneratePACWithRules(direct, custom, gfw, s.proxy))
-		entry.autoProxy = []byte(pacgen.GenerateAutoProxyWithRules(direct, custom, gfw))
-		entry.yellowDogxy = []byte(pacgen.GenerateYellowDogxyWithRules(direct, custom, gfw))
+		direct:  direct,
+		custom:  custom,
+		gfw:     gfw,
 	}
 	s.cached = entry
 	return entry, nil

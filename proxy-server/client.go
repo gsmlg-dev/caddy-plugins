@@ -4,6 +4,7 @@ package proxyserver
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -26,7 +27,7 @@ func init() {
 	httpcaddyfile.RegisterDirectiveOrder("proxy_client", httpcaddyfile.Before, "respond")
 }
 
-// Client relays HTTP/1.1 proxy requests from trusted TCP peers.
+// Client relays HTTP/1.1 proxy requests and serves PAC files to trusted TCP peers.
 type Client struct {
 	Upstream   string `json:"upstream"`
 	Protocol   string `json:"protocol,omitempty"`
@@ -42,11 +43,13 @@ type Client struct {
 	DeniedDestinationCIDRs []string `json:"denied_destination_cidrs,omitzero"`
 
 	PACRouting bool   `json:"pac_routing,omitempty"`
+	PACProxy   string `json:"pac_proxy,omitempty"`
 	GFWList    string `json:"gfwlist,omitempty"`
 	Domains    string `json:"domains,omitempty"`
 	NoProxy    string `json:"noproxy,omitempty"`
 
 	relay *proxy.Relay
+	rules *rules
 }
 
 func (Client) CaddyModule() caddy.ModuleInfo {
@@ -122,6 +125,10 @@ func (c *Client) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				*setting = false
 			default:
 				return d.Err("expected true or false")
+			}
+		case "pac_proxy":
+			if !d.AllArgs(&c.PACProxy) {
+				return d.ArgErr()
 			}
 		case "gfwlist":
 			if !d.AllArgs(&c.GFWList) {
@@ -209,12 +216,12 @@ func (c *Client) Provision(ctx caddy.Context) error {
 	}
 
 	opts := []proxy.Option{proxy.WithLogger(ctx.Logger())}
+	c.rules = newRules(c.GFWList, c.Domains, c.NoProxy)
 	if c.PACRouting {
-		matcher := newRules(c.GFWList, c.Domains, c.NoProxy, "")
-		if _, err := matcher.ensureLoaded(); err != nil {
+		if _, err := c.rules.ensureLoaded(); err != nil {
 			return err
 		}
-		opts = append(opts, proxy.WithMatcher(matcher))
+		opts = append(opts, proxy.WithMatcher(c.rules))
 	}
 
 	c.relay, err = proxy.NewRelay(cfg, opts...)
@@ -222,14 +229,24 @@ func (c *Client) Provision(ctx caddy.Context) error {
 }
 
 func (c *Client) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
-	if r.Method != http.MethodConnect && !r.URL.IsAbs() {
+	// An absolute URL can name a remote site with the same path as a local file.
+	relay := r.Method == http.MethodConnect || r.URL.IsAbs()
+	if !relay && !isPACRequest(r) {
 		return next.ServeHTTP(w, r)
 	}
 	if !c.trustedPeer(r.RemoteAddr) {
 		return caddyhttp.Error(http.StatusForbidden, errors.New("proxy_client does not trust this peer"))
 	}
-	c.relay.ServeHTTP(w, r)
-	return nil
+	if relay {
+		c.relay.ServeHTTP(w, r)
+		return nil
+	}
+	// Use the accepted socket's address, never the request's Host header, in JavaScript.
+	directive := c.PACProxy
+	if addr, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok && directive == "" {
+		directive = "PROXY " + addr.String()
+	}
+	return c.rules.serveFile(w, r, directive)
 }
 
 func (c *Client) trustedPeer(remoteAddr string) bool {
