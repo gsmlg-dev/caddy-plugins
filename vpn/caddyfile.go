@@ -96,7 +96,10 @@ func loadJSON(d *caddyfile.Dispenser, out any) error {
 	if len(data) > 1<<20 {
 		return d.Err("VPN config exceeds 1 MiB")
 	}
-	if err = json.Unmarshal(data, out); err != nil {
+	if !json.Valid(data) {
+		return d.Err("invalid VPN JSON")
+	}
+	if err = caddy.StrictUnmarshalJSON(data, out); err != nil {
 		return d.Errf("invalid VPN JSON: %v", err)
 	}
 	return nil
@@ -115,6 +118,14 @@ func parseServer(d *caddyfile.Dispenser) (server.Config, error) {
 			cfg.ServerNames = d.RemainingArgs()
 			if len(cfg.ServerNames) == 0 {
 				return cfg, d.ArgErr()
+			}
+		case "auth_mode":
+			if cfg.AuthMode != "" || !d.AllArgs(&cfg.AuthMode) || (cfg.AuthMode != "mtls" && cfg.AuthMode != "token") {
+				return cfg, d.Err("auth_mode requires token or mtls, specified once")
+			}
+		case "client_ca_file":
+			if cfg.ClientCAFile != "" || !d.AllArgs(&cfg.ClientCAFile) || cfg.ClientCAFile == "" {
+				return cfg, d.Err("client_ca_file requires one PEM file, specified once")
 			}
 		case "listen":
 			if !d.AllArgs(&cfg.Listen) {
@@ -196,6 +207,15 @@ func parseIdentity(d *caddyfile.Dispenser) (server.Identity, error) {
 		case "on_disconnect":
 			if identity.OnDisconnect != "" || !d.AllArgs(&identity.OnDisconnect) || identity.OnDisconnect == "" {
 				return identity, d.ArgErr()
+			}
+		case "disabled":
+			if identity.Disabled || d.NextArg() {
+				return identity, d.Err("disabled takes no arguments and may appear once")
+			}
+			identity.Disabled = true
+		case "client_dns_name":
+			if identity.ClientDNSName != "" || !d.AllArgs(&identity.ClientDNSName) || identity.ClientDNSName == "" {
+				return identity, d.Err("client_dns_name requires one exact DNS name, specified once")
 			}
 		case "token":
 			if !d.AllArgs(&identity.Token) {

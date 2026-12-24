@@ -163,6 +163,7 @@ func testNativePendingConnectionQuota(t *testing.T, maxConnections, pendingLimit
 		t.Fatal(err)
 	}
 	request.Host = "vpn.test"
+	request.Header.Set("Authorization", "Bearer "+cfg.Identities["alice"].Token)
 	response, err := h3Transport.RoundTrip(request)
 	if err != nil {
 		t.Fatal("pending native connections blocked H3 admission:", err)

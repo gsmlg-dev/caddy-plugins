@@ -27,6 +27,9 @@ const (
 	ConfigHeader          = "X-VPN-Config"
 	DHCPOptionsCapability = "dhcp-options-v1"
 	DHCPOptionsHeader     = "X-VPN-DHCP-Options"
+	// NativeAuthenticationFailed closes a rejected QUIC connection before
+	// any application reply. This denial is terminal for transport fallback.
+	NativeAuthenticationFailed = 4
 )
 
 var (
@@ -170,6 +173,26 @@ func validateReply(o Open, r Reply, httpProfile bool) error {
 		}
 	}
 	return nil
+}
+
+// CanonicalDNSName returns an exact, lower-case ASCII name for VPN SNI and
+// DNS SAN comparisons. Invalid names, IP literals and wildcards return "".
+func CanonicalDNSName(raw string) string {
+	name := strings.TrimSuffix(raw, ".")
+	if _, err := netip.ParseAddr(name); err == nil || len(name) > 253 {
+		return ""
+	}
+	for label := range strings.SplitSeq(name, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return ""
+		}
+		for _, ch := range label {
+			if ch != '-' && !(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') && !(ch >= '0' && ch <= '9') {
+				return ""
+			}
+		}
+	}
+	return strings.ToLower(name)
 }
 
 // ParseTarget never resolves names; callers must apply destination policy after

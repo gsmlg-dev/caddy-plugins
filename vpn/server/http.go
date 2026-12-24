@@ -24,6 +24,66 @@ import (
 
 type datagramServerKey struct{}
 
+type httpPeerKey struct{}
+
+type httpPeer struct {
+	once sync.Once
+	name string
+}
+
+// HTTPConnContext pins the first admitted node for the lifetime of an HTTP
+// connection. A reload can revoke a mapping, but reassigning its SAN to a
+// different identity requires a new connection. Install as http.Server.ConnContext.
+func HTTPConnContext(ctx context.Context, _ net.Conn) context.Context {
+	if ctx.Value(httpPeerKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, httpPeerKey{}, new(httpPeer))
+}
+
+func (c *configuration) httpIdentity(r *http.Request) *identity {
+	if r.TLS == nil || strings.HasPrefix(r.Host, "[") {
+		return nil
+	}
+	host := r.Host
+	if h, port, err := net.SplitHostPort(host); err == nil {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return nil
+		}
+		host = h
+	}
+	auth := r.Header.Values("Authorization")
+	var i *identity
+	if c.clientCAs == nil {
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+		if !c.names[host] || !strings.EqualFold(strings.TrimSuffix(r.TLS.ServerName, "."), host) ||
+			len(auth) != 1 || !strings.HasPrefix(auth[0], "Bearer ") {
+			return nil
+		}
+		var err error
+		i, err = c.authenticate(strings.TrimPrefix(auth[0], "Bearer "))
+		if err != nil {
+			return nil
+		}
+	} else {
+		if len(auth) != 0 || protocol.CanonicalDNSName(host) != protocol.CanonicalDNSName(r.TLS.ServerName) {
+			return nil
+		}
+		i = c.certificateIdentity(r.TLS)
+		if i == nil {
+			return nil
+		}
+	}
+	if peer, ok := r.Context().Value(httpPeerKey{}).(*httpPeer); ok {
+		peer.once.Do(func() { peer.name = i.name })
+		if peer.name != i.name {
+			return nil
+		}
+	}
+	return i
+}
+
 func unwrap(w http.ResponseWriter) http.ResponseWriter {
 	for {
 		next, ok := w.(interface{ Unwrap() http.ResponseWriter })
@@ -60,13 +120,10 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			<-deadlineDone
 		}
 	}()
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	if !e.config.Load().names[host] || r.TLS == nil || !strings.EqualFold(strings.TrimSuffix(r.TLS.ServerName, "."), host) {
-		http.Error(w, "misdirected VPN request", http.StatusMisdirectedRequest)
+	// Admission precedes discovery, path parsing and all protocol hints.
+	grant := e.config.Load().httpIdentity(r)
+	if grant == nil || !e.enabled.Load() {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
 	if r.ProtoMajor != 2 && r.ProtoMajor != 3 {
@@ -102,12 +159,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	open := protocol.Open{Version: protocol.Version, Mode: mode, Target: target, Token: strings.TrimPrefix(auth, "Bearer ")}
+	open := protocol.Open{Version: protocol.Version, Mode: mode, Target: target}
 	if mode == "ip" {
 		for _, offer := range r.Header.Values("X-VPN-MDNS") {
 			if strings.HasPrefix(offer, mdns.CapabilityPrefix) {
@@ -126,9 +178,13 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		open.MTU = n
 	}
-	i, err := e.authorize(open)
+	i, err := e.authorize(open, grant)
 	if err != nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if errors.Is(err, errModeDenied) {
+			http.Error(w, "mode denied", http.StatusForbidden)
+		} else {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+		}
 		return
 	}
 	if mode == "tcp" {

@@ -98,7 +98,7 @@ func TestProbeSetupBudgetFollowsPreparedProtocols(t *testing.T) {
 }
 
 func TestURLTestTerminalFailureDoesNotPromoteFallback(t *testing.T) {
-	for _, status := range []int{0, http.StatusUnauthorized, http.StatusForbidden} {
+	for _, status := range []int{0, http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			var opens atomic.Int32
 			remote := probeEndpoint(t, func(w http.ResponseWriter, r *http.Request) {

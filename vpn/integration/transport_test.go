@@ -200,7 +200,12 @@ func TestTUNPipelineWithMemoryBackend(t *testing.T) {
 
 func udpEcho(t *testing.T) string {
 	t.Helper()
-	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	return udpEchoAt(t, "127.0.0.1:0")
+}
+
+func udpEchoAt(t *testing.T, address string) string {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", address)
 	if err != nil {
 		t.Fatal(err)
 	}

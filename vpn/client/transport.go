@@ -32,17 +32,19 @@ import (
 // Remote is one authenticated VPN endpoint. Address controls dialing;
 // ServerName controls both certificate verification and virtual-host routing.
 type Remote struct {
-	MDNS          *mdns.Config `json:"mdns,omitempty"`
-	OnConnect     string       `json:"on_connect,omitempty"`
-	OnDisconnect  string       `json:"on_disconnect,omitempty"`
-	Address       string       `json:"address"`
-	ServerName    string       `json:"server_name"`
-	Token         string       `json:"token,omitempty"`
-	TokenEnv      string       `json:"token_env,omitempty"`
-	CAFile        string       `json:"ca_file,omitempty"`
-	AllowPingFrom netip.Addr   `json:"allow_ping_from,omitzero"`
-	Protocols     []string     `json:"protocols,omitempty"`
-	DialTimeoutMS int          `json:"dial_timeout_ms,omitempty"`
+	MDNS                  *mdns.Config `json:"mdns,omitempty"`
+	OnConnect             string       `json:"on_connect,omitempty"`
+	OnDisconnect          string       `json:"on_disconnect,omitempty"`
+	Address               string       `json:"address"`
+	ServerName            string       `json:"server_name"`
+	Token                 string       `json:"token,omitempty"`
+	TokenEnv              string       `json:"token_env,omitempty"`
+	CAFile                string       `json:"ca_file,omitempty"`
+	ClientCertificateFile string       `json:"client_certificate_file,omitempty"`
+	ClientKeyFile         string       `json:"client_key_file,omitempty"`
+	AllowPingFrom         netip.Addr   `json:"allow_ping_from,omitzero"`
+	Protocols             []string     `json:"protocols,omitempty"`
+	DialTimeoutMS         int          `json:"dial_timeout_ms,omitempty"`
 }
 
 func (r Remote) prepare() (Remote, *tls.Config, error) {
@@ -61,10 +63,20 @@ func (r Remote) prepare() (Remote, *tls.Config, error) {
 	if r.Token != "" && r.TokenEnv != "" {
 		return r, nil, errors.New("token and token_env are mutually exclusive")
 	}
+	if (r.ClientCertificateFile == "") != (r.ClientKeyFile == "") {
+		return r, nil, errors.New("client_certificate_file and client_key_file must be set together")
+	}
+	certificateMode := r.ClientCertificateFile != ""
+	if certificateMode && protocol.CanonicalDNSName(r.ServerName) == "" {
+		return r, nil, errors.New("mTLS requires an exact DNS server_name for SNI")
+	}
+	if certificateMode && (r.Token != "" || r.TokenEnv != "") {
+		return r, nil, errors.New("client certificates and token/token_env are mutually exclusive")
+	}
 	if r.TokenEnv != "" {
 		r.Token = os.Getenv(r.TokenEnv)
 	}
-	if len(r.Token) < 16 || len(r.Token) > 8192 {
+	if !certificateMode && (len(r.Token) < 16 || len(r.Token) > 8192) {
 		return r, nil, errors.New("VPN token must contain 16..8192 bytes")
 	}
 	if len(r.Protocols) == 0 {
@@ -84,6 +96,13 @@ func (r Remote) prepare() (Remote, *tls.Config, error) {
 		return r, nil, errors.New("dial_timeout_ms must be 100..120000")
 	}
 	cfg := &tls.Config{MinVersion: tls.VersionTLS13, ServerName: r.ServerName}
+	if certificateMode {
+		cert, err := tls.LoadX509KeyPair(r.ClientCertificateFile, r.ClientKeyFile)
+		if err != nil {
+			return r, nil, fmt.Errorf("VPN client certificate: %w", err)
+		}
+		cfg.Certificates = []tls.Certificate{cert}
+	}
 	if r.CAFile != "" {
 		pem, err := os.ReadFile(r.CAFile)
 		if err != nil {
@@ -117,12 +136,39 @@ type PacketSession interface {
 }
 
 type connection struct {
-	protocol    string
-	q           *quic.Conn
-	h3          *http3.ClientConn
-	h3Transport *http3.Transport
-	h2          h2Client
-	tcp         net.Conn
+	protocol             string
+	q                    *quic.Conn
+	h3                   *http3.ClientConn
+	h3Transport          *http3.Transport
+	h2                   h2Client
+	tcp                  net.Conn
+	certificateRequested atomic.Bool
+}
+
+var errClientAuth = errors.New("VPN client certificate authentication not confirmed")
+
+// In TLS 1.3 the client can finish its handshake before the server verifies
+// its certificate. A write may fail before net/http reads the TLS alert.
+// The first application bytes (H2 SETTINGS) confirm server acceptance.
+type h2TLSConn struct {
+	*tls.Conn
+	received atomic.Bool
+}
+
+func (c *h2TLSConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.received.Store(true)
+	}
+	return n, err
+}
+
+func (c *connection) failure(err error) error {
+	tcp, _ := c.tcp.(*h2TLSConn)
+	if c.protocol == "h2" && c.certificateRequested.Load() && (tcp == nil || !tcp.received.Load()) {
+		return fmt.Errorf("%w: %w", errClientAuth, err)
+	}
+	return err
 }
 
 // Each HTTP/2 connection carries exactly one association. The upload remains
@@ -160,6 +206,13 @@ type BeforeOpenError struct{ Err error }
 func (e *BeforeOpenError) Error() string { return e.Err.Error() }
 func (e *BeforeOpenError) Unwrap() error { return e.Err }
 
+// remoteConfigurationError distinguishes local credential or trust material
+// failures from an unavailable endpoint, including files replaced after New.
+type remoteConfigurationError struct{ err error }
+
+func (e *remoteConfigurationError) Error() string { return e.err.Error() }
+func (e *remoteConfigurationError) Unwrap() error { return e.err }
+
 func (c *connection) close() error {
 	if c.q != nil {
 		return c.q.CloseWithError(0, "client closed")
@@ -184,6 +237,17 @@ func connect(ctx context.Context, r Remote, tc *tls.Config, mode string) (*conne
 		dialCtx, cancel := context.WithTimeout(ctx, time.Duration(r.DialTimeoutMS)*time.Millisecond)
 		c := &connection{protocol: p}
 		cfg := tc.Clone()
+		cfg.GetClientCertificate = func(cri *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			c.certificateRequested.Store(true)
+			if len(cfg.Certificates) == 0 {
+				return &tls.Certificate{}, nil // Token client on an optional mTLS site.
+			}
+			cert := &cfg.Certificates[0]
+			if err := cri.SupportsCertificate(cert); err != nil {
+				return nil, fmt.Errorf("%w: %w", errClientAuth, err)
+			}
+			return cert, nil
+		}
 		var err error
 		if p == "h2" {
 			cfg.NextProtos = []string{"h2"}
@@ -191,12 +255,17 @@ func connect(ctx context.Context, r Remote, tc *tls.Config, mode string) (*conne
 			raw, err = (&tls.Dialer{Config: cfg}).DialContext(dialCtx, "tcp", r.Address)
 			if err == nil {
 				c.tcp = raw
+				if c.certificateRequested.Load() {
+					c.tcp = &h2TLSConn{Conn: raw.(*tls.Conn)}
+				}
 				if raw.(*tls.Conn).ConnectionState().NegotiatedProtocol != "h2" {
 					err = errors.New("peer did not negotiate h2")
+				} else if len(cfg.Certificates) > 0 && !c.certificateRequested.Load() {
+					err = errClientAuth
 				} else if mode == "tcp" {
-					c.h2, err = newStandardH2(raw)
+					c.h2, err = newStandardH2(c.tcp)
 				} else {
-					c.h2, err = newPacketH2(dialCtx, raw)
+					c.h2, err = newPacketH2(dialCtx, c.tcp)
 				}
 			}
 		} else {
@@ -206,6 +275,9 @@ func connect(ctx context.Context, r Remote, tc *tls.Config, mode string) (*conne
 			}
 			cfg.NextProtos = []string{alpn}
 			c.q, err = quic.DialAddr(dialCtx, r.Address, cfg, &quic.Config{EnableDatagrams: true, InitialPacketSize: 1400, KeepAlivePeriod: 20 * time.Second, HandshakeIdleTimeout: time.Duration(r.DialTimeoutMS) * time.Millisecond, MaxIdleTimeout: time.Minute})
+			if err == nil && len(cfg.Certificates) > 0 && !c.certificateRequested.Load() {
+				err = errClientAuth
+			}
 			if err == nil && !c.q.ConnectionState().SupportsDatagrams.Remote {
 				err = errors.New("peer has no QUIC DATAGRAM support")
 			}
@@ -229,7 +301,8 @@ func connect(ctx context.Context, r Remote, tc *tls.Config, mode string) (*conne
 			return c, nil
 		}
 		_ = c.close()
-		if isCertificateError(err) {
+		err = c.failure(err)
+		if isAuthenticationError(err) {
 			return nil, err
 		}
 		failures = append(failures, fmt.Errorf("%s: %w", p, err))
@@ -241,7 +314,39 @@ func isCertificateError(err error) bool {
 	var verify *tls.CertificateVerificationError
 	var unknown x509.UnknownAuthorityError
 	var hostname x509.HostnameError
-	return errors.As(err, &verify) || errors.As(err, &unknown) || errors.As(err, &hostname)
+	var invalid x509.CertificateInvalidError
+	return errors.As(err, &verify) || errors.As(err, &unknown) || errors.As(err, &hostname) || errors.As(err, &invalid)
+}
+
+// TLS client-authentication failures can arrive from the peer, after local
+// server verification succeeded. Treat those alerts and explicit VPN admission
+// refusals as terminal even when they precede Open. Unsupported ALPN still
+// permits trying another configured transport.
+func isAuthenticationError(err error) bool {
+	var configuration *remoteConfigurationError
+	if errors.Is(err, errClientAuth) || errors.As(err, &configuration) {
+		return true
+	}
+	if isCertificateError(err) {
+		return true
+	}
+	var alert tls.AlertError
+	if errors.As(err, &alert) {
+		return alert != 120 // no_application_protocol
+	}
+	var transport *quic.TransportError
+	if errors.As(err, &transport) && transport.ErrorCode.IsCryptoError() {
+		return transport.ErrorCode != 0x100+120
+	}
+	var application *quic.ApplicationError
+	if errors.As(err, &application) && application.Remote && (application.ErrorCode == protocol.NativeAuthenticationFailed || application.ErrorCode == 3) {
+		return true
+	}
+	// crypto/tls reports remote TCP alerts through an unexported alert type
+	// inside net.OpError. The exported AlertError is used only for QUIC.
+	var operation *net.OpError
+	return errors.As(err, &operation) && operation.Op == "remote error" && operation.Err != nil &&
+		strings.HasPrefix(operation.Err.Error(), "tls: ") && operation.Err.Error() != "tls: no application protocol"
 }
 
 // Native control I/O has no context parameter. Interrupt both directions on
@@ -307,7 +412,7 @@ func dialPacket(ctx context.Context, remote Remote, mode, target string, mtu int
 	}
 	r, tc, err := remote.prepare()
 	if err != nil {
-		return nil, err
+		return nil, &remoteConfigurationError{err: err}
 	}
 	o.Token = r.Token
 	c, err := connect(ctx, r, tc, mode)
@@ -702,7 +807,9 @@ func requestFor(ctx context.Context, r Remote, o protocol.Open) (*http.Request, 
 	}
 	req := &http.Request{Method: method, URL: u, Host: r.ServerName, Header: make(http.Header), Proto: proto, ContentLength: -1}
 	req = req.WithContext(ctx)
-	req.Header.Set("Authorization", "Bearer "+r.Token)
+	if r.ClientCertificateFile == "" {
+		req.Header.Set("Authorization", "Bearer "+r.Token)
+	}
 	req.Header.Set("X-VPN-Version", "1")
 	if o.Mode == "ip" {
 		for _, c := range o.Capabilities {
@@ -763,7 +870,7 @@ func openHTTP(ctx context.Context, c *connection, r Remote, o protocol.Open) (*h
 		resp, s.writer, err = c.h2.open(req)
 	}
 	if err != nil {
-		return nil, protocol.Reply{}, err
+		return nil, protocol.Reply{}, c.failure(err)
 	}
 	s.reader = resp.Body
 	if resp.StatusCode != http.StatusOK && resp.Header.Get("X-VPN-Error") == "lease_unavailable" {
@@ -803,7 +910,7 @@ func DialTCP(ctx context.Context, remote Remote, target string) (net.Conn, error
 	}
 	r, tc, err := remote.prepare()
 	if err != nil {
-		return nil, err
+		return nil, &remoteConfigurationError{err: err}
 	}
 	o.Token = r.Token
 	c, err := connect(ctx, r, tc, o.Mode)

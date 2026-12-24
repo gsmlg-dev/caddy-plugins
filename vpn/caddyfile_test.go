@@ -2,6 +2,7 @@ package vpn
 
 import (
 	"encoding/json"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -173,6 +174,113 @@ func TestSessionExtensionsAdaptLikeJSON(t *testing.T) {
 		s := strings.Replace(input, "services _ssh._tcp _ipp._tcp", bad, 1)
 		if _, _, err = caddyconfig.GetAdapter("caddyfile").Adapt([]byte(s), nil); err == nil {
 			t.Error("accepted", bad)
+		}
+	}
+}
+
+func TestMTLSExamplesAdaptWithSiteScopedClientAuth(t *testing.T) {
+	data, err := os.ReadFile("examples/mtls.Caddyfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Load the same outbound JSON file that the standalone client accepts.
+	input := strings.Replace(string(data), "vpn {", "vpn {\n\t\tclient laptop {\n\t\t\tconfig examples/client-mtls.json\n\t\t}", 1)
+	encoded, _, err := caddyconfig.GetAdapter("caddyfile").Adapt([]byte(input), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Apps struct {
+			VPN  App
+			HTTP struct {
+				Servers map[string]struct {
+					Listen   []string
+					Policies []struct {
+						Match struct{ SNI []string }
+						Auth  *struct {
+							Mode string
+							CA   struct {
+								Provider string
+								Files    []string `json:"pem_files"`
+							}
+						} `json:"client_authentication"`
+					} `json:"tls_connection_policies"`
+					Wrappers []struct{ Wrapper, Server string } `json:"packet_conn_wrappers"`
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal(encoded, &doc); err != nil {
+		t.Fatal(err)
+	}
+	var want server.Config
+	data, err = os.ReadFile("examples/server-mtls.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &want); err != nil {
+		t.Fatal(err)
+	}
+	if got := doc.Apps.VPN.Servers["office"]; got.AuthMode != "mtls" || !reflect.DeepEqual(got, want) {
+		t.Fatal("Caddyfile and server-mtls.json disagree")
+	}
+	remote := doc.Apps.VPN.Clients["laptop"].Outbounds["office"]
+	if remote.ClientCertificateFile != "/etc/caddy/vpn/laptop-chain.pem" || remote.ClientKeyFile != "/etc/caddy/vpn/laptop.key" || remote.Token != "" || remote.TokenEnv != "" {
+		t.Fatal("embedded client credentials lost during adaptation")
+	}
+	shared := doc.Apps.HTTP.Servers["srv0"]
+	if !slices.Equal(shared.Listen, []string{":443"}) || len(shared.Wrappers) != 1 || shared.Wrappers[0].Server != "office" || shared.Wrappers[0].Wrapper != "vpn" {
+		t.Fatal("missing shared UDP listener")
+	}
+	if len(shared.Policies) != 2 || shared.Policies[1].Auth != nil || !slices.Equal(shared.Policies[0].Match.SNI, want.ServerNames) {
+		t.Fatal("client auth is not scoped to VPN SNI")
+	}
+	if auth := shared.Policies[0].Auth; auth == nil || auth.Mode != "verify_if_given" || auth.CA.Provider != "file" || !slices.Equal(auth.CA.Files, []string{want.ClientCAFile}) {
+		t.Fatal("H2 site and UDP engine need the same client CA")
+	}
+}
+
+func TestMTLSCaddyfileRejectsAmbiguousOptions(t *testing.T) {
+	data, err := os.ReadFile("examples/mtls.Caddyfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapt := func(key, value string) ([]byte, error) {
+		encoded, _, err := caddyconfig.GetAdapter("caddyfile").Adapt([]byte(strings.Replace(string(data), key, value, 1)), nil)
+		return encoded, err
+	}
+	for _, tc := range []struct{ key, value string }{
+		{"auth_mode mtls", "auth_mode"},
+		{"auth_mode mtls", "auth_mode auto"},
+		{"auth_mode mtls", "auth_mode mtls\n auth_mode token"},
+		{"client_ca_file", "client_ca_file /tmp/unused\n client_ca_file"},
+		{"client_dns_name", "client_dns_name other.test\n client_dns_name"},
+		{"client_dns_name", "client_dns_name other.test"},
+		{"client_dns_name", "disabled false\n client_dns_name"},
+	} {
+		if _, err := adapt(tc.key, tc.value); err == nil {
+			t.Errorf("invalid %q accepted", tc.value)
+		}
+	}
+	encoded, err := adapt("client_dns_name", "disabled\n client_dns_name")
+	if err != nil || !strings.Contains(string(encoded), `"disabled":true`) {
+		t.Fatal("identity disable option did not adapt", err)
+	}
+}
+
+func TestVPNConfigFileRejectsUnknownAuthenticationFields(t *testing.T) {
+	path := t.TempDir() + "/vpn.json"
+	for _, tc := range []struct{ block, data string }{
+		{"server", `{"auth_mod":"mtls","identities":{}}`},
+		{"client", `{"outbounds":{"office":{"client_certificat_file":"node.pem"}}}`},
+		{"client", `{} {"outbounds":{}}`},
+	} {
+		if err := os.WriteFile(path, []byte(tc.data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		input := "{\n vpn {\n  " + tc.block + " office {\n   config " + path + "\n  }\n }\n}\n"
+		if _, _, err := caddyconfig.GetAdapter("caddyfile").Adapt([]byte(input), nil); err == nil || !strings.Contains(err.Error(), "invalid VPN JSON") {
+			t.Fatalf("expected invalid %s JSON, got %v", tc.block, err)
 		}
 	}
 }

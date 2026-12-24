@@ -514,7 +514,7 @@ func (c *Client) recordHealth(name string, err error, latency time.Duration) {
 	// A policy or certificate failure must not promote a fallback such as
 	// DIRECT on the next request.
 	var remote *protocol.RemoteError
-	if errors.As(err, &remote) || isCertificateError(err) {
+	if errors.As(err, &remote) || isAuthenticationError(err) {
 		return
 	}
 	c.mu.Lock()

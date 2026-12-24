@@ -43,7 +43,6 @@ type Engine struct {
 	Resolver        *net.Resolver
 	Dialer          net.Dialer
 	config          atomic.Pointer[configuration]
-	tls             atomic.Pointer[tls.Config]
 	enabled         atomic.Bool
 	mu              sync.Mutex
 	connections     map[*quic.Conn]*nativeAuthentication
@@ -79,8 +78,8 @@ func New(c Config, tlsConfig *tls.Config) (*Engine, error) {
 	e.leases = make(map[string]*binding)
 	e.requestLease = requestLease
 	e.addReturnRoute = addReturnRoute
+	cc.tls = tlsConfig.Clone()
 	e.config.Store(cc)
-	e.tls.Store(tlsConfig.Clone())
 	e.enabled.Store(true)
 	return e, nil
 }
@@ -100,10 +99,19 @@ func (e *Engine) Configure(c Config, tc *tls.Config) error {
 		return errors.New("changing running VPN devices requires restarting the server")
 	}
 	previous := e.config.Load()
+	// Publish the TLS selector and its admission policy together. Compare
+	// actual CA sets so replacing a bundle at the same path revokes sessions.
+	unchanged := previous.clientCAs.Equal(cc.clientCAs) &&
+		reflect.DeepEqual(previous.identities, cc.identities) &&
+		reflect.DeepEqual(previous.names, cc.names)
+	if unchanged {
+		// Preserve grants for Opens in progress across unrelated reloads.
+		cc.identities, cc.byClientDNSName = previous.identities, previous.byClientDNSName
+	}
+	cc.tls = tc.Clone()
 	e.config.Store(cc)
-	e.tls.Store(tc.Clone())
 	e.deviceMu.Unlock()
-	if previous != nil && !reflect.DeepEqual(previous.config.Identities, c.Identities) {
+	if !unchanged {
 		e.Revoke()
 	}
 	return nil
@@ -125,10 +133,11 @@ func (e *Engine) Matches(serverName string, alpns []string) bool {
 
 func (e *Engine) serverTLS() *tls.Config {
 	return &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{protocol.ALPN, http3.NextProtoH3}, GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-		if !e.config.Load().names[strings.ToLower(strings.TrimSuffix(hello.ServerName, "."))] {
+		cc := e.config.Load()
+		if !cc.names[strings.ToLower(strings.TrimSuffix(hello.ServerName, "."))] {
 			return nil, errors.New("unconfigured VPN server name")
 		}
-		cfg := e.tls.Load().Clone()
+		cfg := cc.tls.Clone()
 		if cfg.GetConfigForClient != nil {
 			selected, err := cfg.GetConfigForClient(hello)
 			if err != nil {
@@ -140,6 +149,17 @@ func (e *Engine) serverTLS() *tls.Config {
 		}
 		cfg.NextProtos = []string{protocol.ALPN, http3.NextProtoH3}
 		cfg.MinVersion = tls.VersionTLS13
+		if cc.clientCAs != nil {
+			// Apply this after Caddy's certificate selection and only to the
+			// private clone. H3 can then return HTTP 400 to a missing peer.
+			cfg.ClientCAs = cc.clientCAs
+			if cfg.ClientAuth == tls.RequireAnyClientCert || cfg.ClientAuth == tls.RequireAndVerifyClientCert {
+				cfg.ClientAuth = tls.RequireAndVerifyClientCert
+			} else {
+				cfg.ClientAuth = tls.VerifyClientCertIfGiven
+			}
+			cfg.SessionTicketsDisabled = true
+		}
 		return cfg, nil
 	}}
 }
@@ -173,7 +193,7 @@ func (e *Engine) ServeQUIC(pc net.PacketConn, generator quic.ConnectionIDGenerat
 		e.mu.Unlock()
 	}()
 	h3 := &http3.Server{Handler: e, EnableDatagrams: true, IdleTimeout: c.IdleTimeout, MaxHeaderBytes: 32 << 10, ConnContext: func(ctx context.Context, _ *quic.Conn) context.Context {
-		return context.WithValue(ctx, datagramServerKey{}, true)
+		return context.WithValue(HTTPConnContext(ctx, nil), datagramServerKey{}, true)
 	}}
 	for {
 		conn, err := listener.Accept(context.Background())
@@ -181,7 +201,13 @@ func (e *Engine) ServeQUIC(pc net.PacketConn, generator quic.ConnectionIDGenerat
 			return err
 		}
 		acceptedAt := time.Now()
-		native := conn.ConnectionState().TLS.NegotiatedProtocol == protocol.ALPN
+		state := conn.ConnectionState().TLS
+		native := state.NegotiatedProtocol == protocol.ALPN
+		cc := e.config.Load()
+		if native && cc.clientCAs != nil && cc.certificateIdentity(&state) == nil {
+			_ = conn.CloseWithError(protocol.NativeAuthenticationFailed, "")
+			continue
+		}
 		e.mu.Lock()
 		select {
 		case <-e.done:
@@ -449,6 +475,9 @@ func (a *association) Read(ctx context.Context) ([]byte, error) {
 func (e *Engine) acquire(i *identity, mode string) (func(), error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if !e.enabled.Load() || e.config.Load().identities[i.name] != i {
+		return nil, errors.New("VPN authorization changed")
+	}
 	if e.flows[i.name] >= i.config.MaxFlows {
 		return nil, errors.New("flow limit")
 	}
@@ -472,19 +501,32 @@ func (e *Engine) acquire(i *identity, mode string) (func(), error) {
 	}, nil
 }
 
-func (e *Engine) authorize(open protocol.Open) (*identity, error) {
+var errModeDenied = errors.New("mode denied")
+
+// Both HTTP profiles authenticate before routing. Only native token mode
+// authenticates inside Open. Grants cannot survive a change in policy.
+func (e *Engine) authorize(open protocol.Open, grant *identity) (*identity, error) {
 	if !e.enabled.Load() {
 		return nil, errors.New("gateway unavailable")
 	}
 	if err := open.Validate(); err != nil {
 		return nil, err
 	}
-	i, err := e.config.Load().authenticate(open.Token)
-	if err != nil {
-		return nil, err
+	cc := e.config.Load()
+	i := grant
+	if i != nil {
+		if open.Token != "" || cc.identities[i.name] != i || i.config.Disabled {
+			return nil, errors.New("unauthorized")
+		}
+	} else {
+		var err error
+		i, err = cc.authenticate(open.Token)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if !i.modes[open.Mode] {
-		return nil, errors.New("mode denied")
+		return nil, errModeDenied
 	}
 	return i, nil
 }
@@ -509,11 +551,12 @@ func (e *Engine) openAssociation(ctx context.Context, i *identity, open protocol
 		lock.Lock()
 		defer lock.Unlock()
 		cc := e.config.Load()
-		current, err := cc.authenticate(open.Token)
-		if err != nil || !e.enabled.Load() || !current.modes["ip"] || current.name != i.name {
+		// The grant is immutable and belongs to exactly one admission
+		// policy. Do not re-interpret an empty mTLS Open as a bearer token.
+		if !e.enabled.Load() || !i.modes["ip"] || cc.identities[i.name] != i {
 			return nil, errors.New("IP authorization changed")
 		}
-		i = current
+		var err error
 		events, err = e.hooks.Reserve(i.name, i.config.OnConnect, i.config.OnDisconnect)
 		if err != nil {
 			return nil, err
@@ -562,22 +605,21 @@ func (e *Engine) openAssociation(ctx context.Context, i *identity, open protocol
 				}
 			}()
 		}
+		// Recheck the grant after asynchronous setup and before disturbing
+		// an existing session. Configure cannot publish during takeover.
+		e.deviceMu.RLock()
+		defer e.deviceMu.RUnlock()
+		if !e.enabled.Load() || ctx.Err() != nil || e.config.Load().identities[i.name] != i {
+			return nil, errors.New("IP authorization changed")
+		}
+		if lease != nil && (e.devices[i.name] != gateway || !lease.valid()) {
+			return nil, dhcp.ErrUnavailable
+		}
 		e.mu.Lock()
 		previous := e.ipSessions[i.name]
 		e.mu.Unlock()
 		if previous != nil {
 			_ = previous.end("replaced")
-		}
-		// Only publication and attachment take the device lock. Recheck
-		// authorization after any asynchronous network acquisition.
-		e.deviceMu.RLock()
-		defer e.deviceMu.RUnlock()
-		latest := e.config.Load()
-		if !e.enabled.Load() || ctx.Err() != nil || (latest != cc && !reflect.DeepEqual(cc.config.Identities, latest.config.Identities)) {
-			return nil, errors.New("IP authorization changed")
-		}
-		if lease != nil && (e.devices[i.name] != gateway || !lease.valid()) {
-			return nil, dhcp.ErrUnavailable
 		}
 	}
 	release, err := e.acquire(i, open.Mode)

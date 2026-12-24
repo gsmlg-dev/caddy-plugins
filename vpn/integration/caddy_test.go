@@ -58,21 +58,7 @@ func TestCaddyBinarySharedPortAndReload(t *testing.T) {
 	startCaddyProcess(t, dir, config)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	adminHTTP := &http.Client{Timeout: 2 * time.Second}
-	for {
-		r, readyErr := adminHTTP.Get("http://" + admin + "/config/")
-		if readyErr == nil {
-			r.Body.Close()
-			if r.StatusCode == http.StatusOK {
-				break
-			}
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("Caddy did not become ready:", readyErr)
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
+	adminHTTP := waitCaddyAdmin(t, ctx, admin)
 	remote := client.Remote{Address: address, ServerName: "vpn.test", Token: testToken, CAFile: cert, Protocols: []string{"quic"}}
 	udpTarget, tcpTarget := udpEcho(t), tcpEcho(t)
 	survivor, err := client.DialPacket(ctx, remote, "udp", udpTarget, 1280)
@@ -141,6 +127,26 @@ func TestCaddyBinarySharedPortAndReload(t *testing.T) {
 	checkUDP(survivor, "after reload")
 	checkTransports()
 	checkSite("ordinary site reloaded")
+}
+
+func waitCaddyAdmin(t *testing.T, ctx context.Context, admin string) *http.Client {
+	t.Helper()
+	adminHTTP := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{}}
+	t.Cleanup(adminHTTP.CloseIdleConnections)
+	for {
+		r, readyErr := adminHTTP.Get("http://" + admin + "/config/")
+		if readyErr == nil {
+			r.Body.Close()
+			if r.StatusCode == http.StatusOK {
+				return adminHTTP
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("Caddy did not become ready:", readyErr)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 func startCaddyProcess(t *testing.T, dir string, config any) {

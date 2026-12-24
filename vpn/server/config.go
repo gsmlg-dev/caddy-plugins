@@ -6,6 +6,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -24,22 +26,26 @@ import (
 // Identity is an explicit capability grant. There is no anonymous/default
 // identity, implicit private-network access, or implicit unrestricted egress.
 type Identity struct {
-	MDNS         *mdns.Config  `json:"mdns,omitempty"`
-	DHCP         *dhcp.Config  `json:"dhcp,omitempty"`
-	OnConnect    string        `json:"on_connect,omitempty"`
-	OnDisconnect string        `json:"on_disconnect,omitempty"`
-	Token        string        `json:"token"`
-	Modes        []string      `json:"modes"`
-	AllowedCIDRs []string      `json:"allowed_cidrs"`
-	AllowedPorts []uint16      `json:"allowed_ports,omitzero"`
-	Addresses    []string      `json:"addresses,omitempty"`
-	Routes       []string      `json:"routes,omitempty"`
-	DNS          []string      `json:"dns,omitempty"`
-	Device       device.Config `json:"device,omitempty"`
-	MaxFlows     int           `json:"max_flows,omitempty"`
+	MDNS          *mdns.Config  `json:"mdns,omitempty"`
+	DHCP          *dhcp.Config  `json:"dhcp,omitempty"`
+	OnConnect     string        `json:"on_connect,omitempty"`
+	OnDisconnect  string        `json:"on_disconnect,omitempty"`
+	Token         string        `json:"token,omitempty"`
+	ClientDNSName string        `json:"client_dns_name,omitempty"`
+	Disabled      bool          `json:"disabled,omitempty"`
+	Modes         []string      `json:"modes"`
+	AllowedCIDRs  []string      `json:"allowed_cidrs"`
+	AllowedPorts  []uint16      `json:"allowed_ports,omitzero"`
+	Addresses     []string      `json:"addresses,omitempty"`
+	Routes        []string      `json:"routes,omitempty"`
+	DNS           []string      `json:"dns,omitempty"`
+	Device        device.Config `json:"device,omitempty"`
+	MaxFlows      int           `json:"max_flows,omitempty"`
 }
 
 type Config struct {
+	AuthMode        string              `json:"auth_mode,omitempty"`
+	ClientCAFile    string              `json:"client_ca_file,omitempty"`
 	ServerNames     []string            `json:"server_names"`
 	Listen          string              `json:"listen,omitempty"`
 	CertificateFile string              `json:"certificate_file,omitempty"`
@@ -61,9 +67,12 @@ type identity struct {
 }
 
 type configuration struct {
-	config     Config
-	identities []*identity
-	names      map[string]bool
+	config          Config
+	tls             *tls.Config
+	clientCAs       *x509.CertPool
+	byClientDNSName map[string]*identity
+	identities      map[string]*identity
+	names           map[string]bool
 }
 
 func (c Config) Validate() error { _, err := compile(c); return err }
@@ -93,8 +102,26 @@ func compile(c Config) (*configuration, error) {
 	if len(c.ServerNames) == 0 {
 		return nil, errors.New("server_names is required")
 	}
-	r := &configuration{config: c, names: make(map[string]bool)}
+	r := &configuration{config: c, names: make(map[string]bool), identities: make(map[string]*identity)}
+	switch c.AuthMode {
+	case "", "token":
+		if c.ClientCAFile != "" {
+			return nil, errors.New("client_ca_file requires auth_mode mtls")
+		}
+	case "mtls":
+		var err error
+		r.clientCAs, err = loadClientCAs(c.ClientCAFile)
+		if err != nil {
+			return nil, err
+		}
+		r.byClientDNSName = make(map[string]*identity)
+	default:
+		return nil, errors.New("auth_mode must be token or mtls")
+	}
 	for _, name := range c.ServerNames {
+		if r.clientCAs != nil && protocol.CanonicalDNSName(name) == "" {
+			return nil, fmt.Errorf("invalid mTLS server name %q", name)
+		}
 		name = strings.ToLower(strings.TrimSuffix(name, "."))
 		if name == "" || strings.ContainsAny(name, "/* :\r\n\t") {
 			return nil, fmt.Errorf("invalid server name %q", name)
@@ -107,14 +134,32 @@ func compile(c Config) (*configuration, error) {
 	seen := make(map[[32]byte]bool)
 	assigned := make(map[netip.Addr]string)
 	for name, p := range c.Identities {
-		if name == "" || len(p.Token) < 16 || len(p.Token) > 8192 {
-			return nil, fmt.Errorf("identity %q needs a token of at least 16 bytes", name)
+		if name == "" {
+			return nil, errors.New("empty VPN identity name")
 		}
-		i := &identity{name: name, config: p, token: sha256.Sum256([]byte(p.Token)), modes: make(map[string]bool), ports: make(map[uint16]bool)}
-		if seen[i.token] {
-			return nil, errors.New("identity tokens must be unique")
+		i := &identity{name: name, config: p, modes: make(map[string]bool), ports: make(map[uint16]bool)}
+		if r.clientCAs != nil {
+			san := protocol.CanonicalDNSName(p.ClientDNSName)
+			if p.Token != "" || san == "" {
+				return nil, fmt.Errorf("identity %q requires one exact client_dns_name and no token in mtls mode", name)
+			}
+			if r.byClientDNSName[san] != nil {
+				return nil, errors.New("identity client_dns_name values must be unique")
+			}
+			r.byClientDNSName[san] = i
+		} else {
+			if p.ClientDNSName != "" || p.Disabled {
+				return nil, fmt.Errorf("identity %q: client_dns_name and disabled require auth_mode mtls", name)
+			}
+			if len(p.Token) < 16 || len(p.Token) > 8192 {
+				return nil, fmt.Errorf("identity %q requires a 16..8192 byte token", name)
+			}
+			i.token = sha256.Sum256([]byte(p.Token))
+			if seen[i.token] {
+				return nil, errors.New("identity tokens must be unique")
+			}
+			seen[i.token] = true
 		}
-		seen[i.token] = true
 		for _, mode := range p.Modes {
 			if mode != "ip" && mode != "tcp" && mode != "udp" {
 				return nil, fmt.Errorf("identity %q has invalid mode", name)
@@ -190,7 +235,7 @@ func compile(c Config) (*configuration, error) {
 		if i.config.MaxFlows < 1 || i.config.MaxFlows > 65536 {
 			return nil, errors.New("invalid max_flows")
 		}
-		r.identities = append(r.identities, i)
+		r.identities[name] = i
 	}
 	if err := validateDHCP(r); err != nil {
 		return nil, err
@@ -199,6 +244,9 @@ func compile(c Config) (*configuration, error) {
 }
 
 func (c *configuration) authenticate(token string) (*identity, error) {
+	if c.clientCAs != nil || token == "" {
+		return nil, errors.New("unauthorized")
+	}
 	sum := sha256.Sum256([]byte(token))
 	var found *identity
 	for _, i := range c.identities {
@@ -206,7 +254,7 @@ func (c *configuration) authenticate(token string) (*identity, error) {
 			found = i
 		}
 	}
-	if found == nil || token == "" {
+	if found == nil {
 		return nil, errors.New("unauthorized")
 	}
 	return found, nil

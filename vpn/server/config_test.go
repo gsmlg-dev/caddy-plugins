@@ -59,7 +59,7 @@ func TestPacketPolicyRejectsSpoofingDeniedDestinationsAndFragments(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	i := c.identities[0]
+	i := c.identities["alice"]
 	valid := ipv4Packet([4]byte{10, 77, 0, 2}, [4]byte{10, 1, 1, 1}, 53)
 	if err = i.checkPacket(valid, 1280); err != nil {
 		t.Fatal(err)
@@ -80,7 +80,7 @@ func TestResolvedDestinationIsNumericAndACLChecked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	i := c.identities[0]
+	i := c.identities["alice"]
 	if _, err = i.resolve(context.Background(), net.DefaultResolver, "192.0.2.1:443"); err == nil {
 		t.Fatal("denied destination resolved")
 	}

@@ -58,7 +58,9 @@ func (a *App) Provision(ctx caddy.Context) error {
 			return errors.New("empty VPN server name")
 		}
 		for id, identity := range cfg.Identities {
-			identity.Token = replacer.ReplaceAll(identity.Token, "")
+			if cfg.AuthMode != "mtls" {
+				identity.Token = replacer.ReplaceAll(identity.Token, "")
+			}
 			cfg.Identities[id] = identity
 		}
 		a.Servers[name] = cfg
@@ -108,7 +110,9 @@ func (a *App) Provision(ctx caddy.Context) error {
 			return errors.New("empty VPN client name")
 		}
 		for outbound, remote := range cfg.Outbounds {
-			remote.Token = replacer.ReplaceAll(remote.Token, "")
+			if remote.ClientCertificateFile == "" && remote.ClientKeyFile == "" {
+				remote.Token = replacer.ReplaceAll(remote.Token, "")
+			}
 			cfg.Outbounds[outbound] = remote
 		}
 		a.Clients[name] = cfg

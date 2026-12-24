@@ -102,7 +102,7 @@ func TestLeaseTakeoverExpiryAndSourceOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	bad := protocol.Open{Version: 1, Mode: "ip", Token: "incorrect"}
-	if _, err = e.authorize(bad); err == nil || acquired.Load() != 0 {
+	if _, err = e.authorize(bad, nil); err == nil || acquired.Load() != 0 {
 		t.Fatal("lease requested before authentication")
 	}
 	legacy := openManagedAssociation(t, e)
@@ -240,7 +240,7 @@ func TestLeaseDuringPolicyReloadCannotClaimNewStaticAddress(t *testing.T) {
 		return func() error { return nil }, nil
 	}
 	open := protocol.Open{Version: 1, Mode: "ip", Token: cfg.Identities["alice"].Token}
-	who, err := e.authorize(open)
+	who, err := e.authorize(open, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

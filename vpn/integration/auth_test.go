@@ -3,8 +3,10 @@ package integration_test
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,10 +32,37 @@ func TestDialTCPHTTPAuthenticationFailure(t *testing.T) {
 				t.Fatal("bad token accepted")
 			}
 			var remoteErr *protocol.RemoteError
-			if !errors.As(err, &remoteErr) || remoteErr.Code != "http_401" {
+			if !errors.As(err, &remoteErr) || remoteErr.Code != "http_400" {
 				t.Fatalf("expected an authentication error, got %v", err)
 			}
 		})
+	}
+}
+
+func TestTokenDiscoveryRequiresAuthentication(t *testing.T) {
+	remote := endpoint(t)
+	roots := x509.NewCertPool()
+	ca, err := os.ReadFile(remote.CAFile)
+	if err != nil || !roots.AppendCertsFromPEM(ca) {
+		t.Fatal("loading test CA", err)
+	}
+	cfg := &tls.Config{ServerName: remote.ServerName, RootCAs: roots, MinVersion: tls.VersionTLS13}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for _, profile := range []string{"h2", "h3"} {
+		for _, credentials := range [][]string{nil, {"Bearer incorrect"}, {"Bearer " + remote.Token, "Bearer incorrect"}} {
+			headers := make(http.Header)
+			for _, value := range credentials {
+				headers.Add("Authorization", value)
+			}
+			result, err := vpnHTTPRequest(ctx, profile, remote.Address, cfg, "GET", "/.well-known/vpn", remote.ServerName, "", headers)
+			requirePlainHTTP400(t, result, err)
+		}
+		headers := http.Header{"Authorization": {"Bearer " + remote.Token}}
+		result, err := vpnHTTPRequest(ctx, profile, remote.Address, cfg, "GET", "/.well-known/vpn", remote.ServerName, "", headers)
+		if err != nil || result.status != 200 || !strings.Contains(result.body, `"version":1`) {
+			t.Fatalf("%s authenticated discovery: status %d, %v", profile, result.status, err)
+		}
 	}
 }
 

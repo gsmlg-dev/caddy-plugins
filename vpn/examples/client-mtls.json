@@ -1,0 +1,14 @@
+{
+  "outbounds": {
+    "office": {
+      "address": "vpn.example.com:443",
+      "server_name": "vpn.example.com",
+      "client_certificate_file": "/etc/caddy/vpn/laptop-chain.pem",
+      "client_key_file": "/etc/caddy/vpn/laptop.key",
+      "protocols": ["h3", "quic", "h2"]
+    }
+  },
+  "default_outbound": "office",
+  "socks_listen": "127.0.0.1:1080",
+  "http_listen": "127.0.0.1:8080"
+}

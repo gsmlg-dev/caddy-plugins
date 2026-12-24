@@ -169,6 +169,7 @@ func TestSharedUDP443RoutesSNIAndSurvivesConnectionMigration(t *testing.T) {
 			defer vpnHTTP.Close()
 			vpnRequest, _ := http.NewRequestWithContext(ctx, "GET", "https://"+pc.LocalAddr().String()+"/.well-known/vpn", nil)
 			vpnRequest.Host = "vpn.test"
+			vpnRequest.Header.Set("Authorization", "Bearer "+testConfig().Identities["alice"].Token)
 			vpnResponse, err := vpnHTTP.RoundTrip(vpnRequest)
 			if err != nil {
 				t.Fatal(err)

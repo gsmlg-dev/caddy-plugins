@@ -1,0 +1,43 @@
+{
+	vpn {
+		server office {
+			server_names vpn.example.com
+			auth_mode mtls
+			client_ca_file /etc/caddy/vpn/nodes-ca.pem
+
+			identity laptop {
+				client_dns_name laptop.nodes.example.com
+				modes tcp udp
+				allowed_cidrs 10.20.0.0/16
+				allowed_ports 22 53 443
+			}
+			identity router {
+				client_dns_name router.nodes.example.com
+				modes tcp
+				allowed_cidrs 10.30.0.0/16
+				allowed_ports 443
+			}
+		}
+	}
+	servers {
+		packet_conn_wrappers {
+			vpn office
+		}
+	}
+}
+
+vpn.example.com {
+	tls {
+		protocols tls1.3
+		client_auth {
+			mode verify_if_given
+			trust_pool file /etc/caddy/vpn/nodes-ca.pem
+		}
+	}
+	vpn office
+	respond "Bad Request" 400
+}
+
+www.example.com {
+	respond "Ordinary HTTPS"
+}

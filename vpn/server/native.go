@@ -155,7 +155,16 @@ func (s *nativeSession) handleStream(stream *quic.Stream) {
 		return
 	}
 	_ = stream.SetReadDeadline(time.Time{})
-	i, err := s.engine.authorize(open)
+	var cert *identity
+	if cc := s.engine.config.Load(); cc.clientCAs != nil {
+		state := s.conn.ConnectionState().TLS
+		cert = cc.certificateIdentity(&state)
+		if cert == nil || open.Token != "" {
+			_ = s.conn.CloseWithError(protocol.NativeAuthenticationFailed, "")
+			return
+		}
+	}
+	i, err := s.engine.authorize(open, cert)
 	if err != nil {
 		_ = protocol.WriteControl(stream, failure("unauthorized"))
 		return

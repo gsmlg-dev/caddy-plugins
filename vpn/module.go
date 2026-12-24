@@ -11,6 +11,7 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/gsmlg-dev/caddy-plugins/vpn/mux"
+	"github.com/gsmlg-dev/caddy-plugins/vpn/server"
 )
 
 func init() { caddy.RegisterModule(Handler{}); caddy.RegisterModule(PacketWrapper{}) }
@@ -32,6 +33,9 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	lease := app.(*App).serverLeases[h.Server]
 	if lease == nil {
 		return fmt.Errorf("VPN server %q is not configured", h.Server)
+	}
+	if srv, ok := ctx.Value(caddyhttp.ServerCtxKey).(*caddyhttp.Server); ok {
+		srv.RegisterConnContext(server.HTTPConnContext)
 	}
 	h.runtime = lease.runtime
 	return nil
