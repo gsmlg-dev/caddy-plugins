@@ -36,5 +36,5 @@
 }
 vpn.example.com {
 	vpn home
-	respond "VPN gateway"
+	respond "Bad Request" 400
 }

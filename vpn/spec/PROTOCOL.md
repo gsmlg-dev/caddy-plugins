@@ -37,13 +37,22 @@ TLS certificates are verified against the configured server name. SNI selects
 the TLS service; HTTP authority selects the HTTP service. Neither is client
 authentication. Early data does not authorize forwarding before validation.
 
+Each server selects exactly one credential mechanism. Token mode uses a
+Bearer token on HTTP and a token in native Open. In mTLS mode the verified
+leaf must chain to the configured client CA, be valid for client authentication
+and have exactly one DNS SAN mapped to an enabled identity. The application
+requires explicit clientAuth EKU. Each request or stream rechecks the current
+grant. A client cannot supply a Token to an mTLS server or override its
+identity with a header. Go supports both modes. Rust supports Token mode.
+
 ## 2. Native association streams
 
 Each association starts on a client-initiated bidirectional stream. It begins
-with one Open frame and one Reply frame. The first successful Open authenticates
-the connection. All subsequent Opens carry the same credential and must be
-authorized for the same connection identity. No data is forwarded before the
-corresponding association has been authorized.
+with one Open frame. An admitted stream receives a Reply. The first successful
+Open binds the connection identity. All subsequent Opens must be authorized
+for that same identity. An unverified or unmapped mTLS peer can fail TLS or
+receive a QUIC application close (code 4) without a Reply. This refusal is
+terminal. No data is forwarded before authorization.
 
 A control frame is a four-byte unsigned big-endian JSON byte length followed
 by exactly that many UTF-8 bytes. Valid lengths are 1 through 65,536. The JSON
@@ -59,7 +68,7 @@ semantic significance; fixture encodings use the Go declaration order.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `version` | integer | Required; exactly `1` |
-| `token` | string | Bearer credential; maximum 8192 bytes |
+| `token` | string | Required in Token mode, maximum 8192 bytes. Omitted in mTLS mode. |
 | `mode` | string | Required; `ip`, `udp`, or `tcp` |
 | `target` | string | Required for UDP/TCP; `host:port`, bracketed IPv6; absent for IP |
 | `context_id` | integer | Zero or omitted; the server assigns native UDP IDs |
@@ -123,8 +132,13 @@ per-request context IDs.
 
 ## 4. HTTP profiles
 
-Authentication uses `Authorization: Bearer <token>` on every request. HTTP/1.x
-is not part of this implementation profile.
+Every VPN request, including `GET /.well-known/vpn`, requires a matching
+SNI and authority and either one `Authorization: Bearer <token>` in Token
+mode or an authorized TLS peer without an Authorization header in mTLS mode.
+The VPN handler returns HTTP 400 with plain `Bad Request\n` for admission
+failures, without a challenge or VPN metadata. TLS or the HTTP router may
+reject a connection before dispatch. Authenticated mode and destination
+denials return 403. HTTP/1.x is outside this tunnel profile.
 
 | Mode | Request | Path |
 | --- | --- | --- |

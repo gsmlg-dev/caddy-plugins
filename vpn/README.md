@@ -45,6 +45,16 @@ The TCP POST tunnel does not require Extended CONNECT, but IP and UDP over H2 do
 xcaddy build v2.11.9 --with github.com/gsmlg-dev/caddy-plugins/vpn
 ```
 
+To include changes in the current checkout, run from the repository root:
+
+```sh
+mkdir -p bin
+xcaddy build v2.11.9 --output ./bin/caddy-vpn \
+  --with github.com/gsmlg-dev/caddy-plugins/vpn \
+  --replace "github.com/gsmlg-dev/caddy-plugins=$PWD"
+go build -mod=readonly -o ./bin/caddy-vpn-client ./cmd/caddy-vpn-client
+```
+
 The repository's `all` package includes this plugin as well. Registered modules:
 
 | Module ID | Role |
@@ -55,9 +65,97 @@ The repository's `all` package includes this plugin as well. Registered modules:
 
 ## Serve VPN and ordinary websites on port 443
 
-Use a dedicated VPN hostname. Set a unique, random token for each device; the
-following environment variable must contain at least 16 bytes. The client
-verifies the certificate for `vpn.example.com` even when dialing a numeric IP.
+Use a dedicated VPN hostname. The client verifies the certificate for
+`vpn.example.com` even when dialing a numeric IP. Choose one authentication
+mode per named VPN server. Both protect discovery and every tunnel request.
+
+### Two nodes with mTLS
+
+The complete [mTLS Caddyfile](examples/mtls.Caddyfile) serves a VPN on
+`vpn.example.com` and ordinary HTTPS on `www.example.com`. Both use TCP and
+UDP 443. [server-mtls.json](examples/server-mtls.json) contains the equivalent
+`apps.vpn.servers.office` object. The following variant loads that object:
+
+```caddyfile
+{
+    vpn {
+        server office {
+            config /etc/caddy/vpn/server-mtls.json
+        }
+    }
+    servers {
+        packet_conn_wrappers {
+            vpn office
+        }
+    }
+}
+
+vpn.example.com {
+    tls {
+        protocols tls1.3
+        client_auth {
+            mode verify_if_given
+            trust_pool file /etc/caddy/vpn/nodes-ca.pem
+        }
+    }
+    vpn office
+    respond "Bad Request" 400
+}
+
+www.example.com {
+    respond "Ordinary HTTPS"
+}
+```
+
+Issue a separate private key and leaf certificate per node from a dedicated
+client CA. Use one exact DNS SAN and the explicit `clientAuth` extended key
+usage. If key usage is present it must allow digital signatures. The node
+names need no DNS records. Keep the CA signing key off the gateway.
+
+| Identity | Client DNS SAN | Allowed destinations |
+| --- | --- | --- |
+| `laptop` | `laptop.nodes.example.com` | TCP and UDP to `10.20.0.0/16` on ports 22, 53 and 443 |
+| `router` | `router.nodes.example.com` | TCP to `10.30.0.0/16` on port 443 |
+
+Give each device its own copy of [client-mtls.json](examples/client-mtls.json)
+with the matching cert and key paths. For IP tunnels also configure
+`modes ip`, a different `addresses` and `device` per node (or DHCP), and the
+corresponding [client TUN](CLIENTS.md#tun-and-routing). SANs are matched
+case-insensitively with one optional trailing dot. Missing or multiple DNS
+SANs, wildcards, IP literals, CA leaves and duplicate mappings are rejected.
+The subject CN and forwarded identity headers never grant access.
+
+**Configure both TLS endpoints.** H2 uses the Caddy site's `client_auth`.
+Keep its trust pool scoped to the VPN hostname and set `client_ca_file` to
+the same PEM CA bundle. Without site verification, the handler rejects even
+a presented certificate. The VPN engine configures H3 and native QUIC itself
+on both dedicated and shared UDP sockets, with manual or Caddy-managed server
+certificates. The engine requests and verifies client certificates there.
+For every request or native Open it checks the verified peer against the
+current VPN CA bundle, validity period, SNI and identity map. An HTTP
+connection cannot switch to a different mapped identity on reload.
+
+| Request | Result |
+| --- | --- |
+| VPN HTTP request without an authorized identity, including `GET /.well-known/vpn`, or with an SNI/authority mismatch | Plain `400 Bad Request` and `Bad Request\n`, without VPN headers, challenge, discovery or forwarding |
+| Valid identity with a denied mode or destination | HTTP 403 or a native refusal |
+| Invalid chain, expired certificate or incompatible TLS usage | TLS can reject before HTTP exists |
+| Native QUIC admission failure | TLS failure or connection close without a successful Open |
+
+`verify_if_given` allows a missing certificate to reach the HTTP check.
+Use `require_and_verify` on the H2 site to reject missing certificates at
+the handshake instead. Caddy can reject mismatched hostnames before the
+handler, including with HTTP 421 under strict SNI checking. Keep the site's
+normal TLS protections. A separate proxy SNI retains its own authentication
+and routing. Never use a proxy's destination authority as the VPN SNI.
+
+### Token authentication and migration
+
+Existing servers default to `auth_mode token`. Set a unique random secret
+of at least 16 bytes per device. Clients still send Bearer credentials on
+HTTP and a token in native Open. Anonymous discovery is now closed in this
+mode too. Update health checks to authenticate or check an ordinary site.
+Failed VPN HTTP authentication now returns 400, including for a bad token.
 
 ```caddyfile
 {
@@ -93,13 +191,28 @@ verifies the certificate for `vpn.example.com` even when dialing a numeric IP.
 
 vpn.example.com {
     vpn home
-    respond "VPN gateway"
+    respond "Bad Request" 400
 }
 
 www.example.com {
     respond "Ordinary site"
 }
 ```
+
+To migrate in stages:
+
+1. Upgrade the gateway and Go clients while the existing Token configuration
+   is still in place. Inventory each device's modes, routes, ACLs and TUN.
+2. Prepare an mTLS server on a separate exact SNI. During coexistence give
+   it a dedicated UDP `listen` on another port or a separate listener address
+   and configure its H2 site. One shared UDP wrapper selects one named VPN
+   server. Avoid assigning the same TUN or address to both servers.
+3. Move one Go outbound at a time to its cert/key pair, removing both token
+   fields. Check discovery, allowed traffic and cross-node denial. Leave
+   Token-only clients on the existing endpoint while needed.
+4. Retire the old credentials and move the wrapper to the mTLS server on
+   443 at a planned restart. Alternatively, switch one existing server and
+   all its clients together. A server never accepts both mechanisms.
 
 Caddy continues to own the public UDP socket. The packet wrapper recognizes
 QUIC v1/v2 Initial packets, reassembles ClientHello CRYPTO fragments, and sends
@@ -137,6 +250,8 @@ load its complete JSON object using `config /path/to/file.json`. The global
 | Server field | Behavior |
 | --- | --- |
 | `server_names` | Required exact SNI names. Wildcard routing is not accepted. |
+| `auth_mode` | `token` (default) or `mtls`. |
+| `client_ca_file` | Required in mTLS mode only. PEM certificate authorities for VPN client verification. |
 | `listen` | Optional dedicated UDP address. Omit when using the shared packet wrapper. |
 | `certificate_file`, `key_file` | Optional explicit PEM pair. Otherwise use Caddy TLS management. |
 | `mtu` | Inner MTU, default 1280. Native/H3 DATAGRAM sessions cap this at 1280. |
@@ -153,7 +268,9 @@ Each identity has the following fields:
 
 | Identity field | Behavior |
 | --- | --- |
-| `token` | Required unique secret, 16–8192 bytes; Caddy environment placeholders are supported. |
+| `token` | Token mode only. Required unique secret, 16–8192 bytes. Caddy environment placeholders are supported. |
+| `client_dns_name` | mTLS only. Required unique exact DNS SAN for this identity. |
+| `disabled` | mTLS only. Bare Caddyfile flag or JSON `true` denies this node while retaining the device configuration. |
 | `modes` | Explicit list drawn from `ip`, `tcp`, `udp`. |
 | `allowed_cidrs` | Required explicit destination networks. There is no default allow-all. |
 | `allowed_ports` | Optional TCP/UDP port allowlist. Omission permits all ports within allowed CIDRs. An empty directive or empty JSON array fails validation. |
@@ -320,8 +437,21 @@ owner's TUN or proxy listeners. A shared server engine outlives the configuratio
 generation that first created its UDP wrapper and follows the physical socket's
 lifetime.
 
-Token or ACL changes revoke existing authenticated sessions so the new policy
-applies on reconnect. Unrelated reloads preserve the interfaces and sessions.
+Token, identity, ACL or VPN client CA changes revoke active sessions across
+the named server. Unrelated reloads preserve interfaces and sessions. To
+withdraw a node, set `disabled` on its identity or remove its SAN grant.
+Use `disabled` for an IP identity when retaining its running device. After
+reload, new sessions must pass the current policy. A CA bundle replaced at
+the same path needs a forced reload (`caddy reload --force`) so both TLS
+endpoints read the new contents.
+
+To rotate a node certificate, replace its chain and key together on the
+client. The next dial reads the files. A previously issued certificate for
+the same SAN remains eligible until expiry or a trust or mapping change.
+For a lost key, disable that grant or assign a new DNS SAN and reissue.
+There is no per-serial CRL/OCSP check or automatic teardown of an active
+stream at leaf expiry. New requests and Opens recheck the certificate.
+
 Changing the set of IP identities, their TUN configuration, the server MTU
 for those interfaces, or listener/SNI ownership requires a restart. Changing
 the packet wrapper's server selection also requires a restart because Caddy
@@ -342,7 +472,25 @@ Focused validation:
 ```sh
 go test -mod=readonly -race ./vpn/...
 go vet -mod=readonly ./vpn/...
-VPN_CADDY_BINARY="$PWD/bin/caddy-vpn" go test -mod=readonly -race ./vpn/integration -run TestCaddyBinary
+GODEBUG=http2xconnect=1 VPN_CADDY_BINARY="$PWD/bin/caddy-vpn" \
+  VPN_GO_CLIENT="$PWD/bin/caddy-vpn-client" \
+  go test -count=1 -mod=readonly -race ./vpn/integration -run TestCaddyBinary -v
+```
+
+The mTLS tests create temporary CAs and separate node certificates. They
+exercise real handshakes, credential failures, ACL isolation, reloads,
+the standalone Go CLI (with `VPN_GO_CLIENT`) and embedded Go clients.
+For a Linux test on port 443 with kernel TUN devices and a Basic proxy,
+build `bin/caddy-all` with `./scripts/check-builds.sh`, then run in a private
+network namespace:
+
+```sh
+unshare -Urn sh -ec '
+  ip link set lo up
+  export GODEBUG=http2xconnect=1 VPN_TEST_PORT_443=1 VPN_PRIVILEGED_TUN=1
+  export VPN_CADDY_BINARY="$PWD/bin/caddy-all" VPN_GO_CLIENT="$PWD/bin/caddy-vpn-client"
+  go test -count=1 -mod=readonly -race ./vpn/integration -run TestCaddyBinaryMTLS -v
+'
 ```
 
 The suite uses actual QUIC v1/v2 and HTTP transports with authenticated local

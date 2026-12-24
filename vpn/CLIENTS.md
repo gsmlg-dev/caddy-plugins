@@ -1,6 +1,8 @@
 # Go and Rust VPN clients
 
-Both clients implement the same authenticated wire profile and rule semantics.
+Both clients support Token authentication and the same routing model.
+Per-outbound mTLS is available in the standalone and embedded Go clients.
+The Rust VPN client currently requires a Token server.
 The Go core can run independently or inside the Caddy `vpn` application. The
 Rust core has its own implementation and CLI; it does not invoke the Go binary.
 See [PROTOCOL.md](spec/PROTOCOL.md) for wire framing and shared fixtures.
@@ -23,13 +25,72 @@ rust/target/release/gsmlg-vpn --config vpn/examples/client-proxy.json validate
 rust/target/release/gsmlg-vpn --config vpn/examples/client-proxy.json run
 ```
 
-Set the configured token environment variable before validation or execution.
+For Token configurations, set the configured environment variable before validation or execution.
 Use a separate, sufficiently random token/identity for each device. Client
 configuration and tokens should be readable only by their service account.
 
 For Caddy embedding, use `vpn { client workstation { config /path/client.json } }`
 in the global options block. A server and a client can exist in the same Caddy
 process. See the [server guide](README.md) for the complete Caddyfile shape.
+
+### Go clients with mTLS
+
+Start with [client-mtls.json](examples/client-mtls.json). Use a separate
+key pair for each device. For example, the `laptop` grant in the
+[two-node gateway](examples/mtls.Caddyfile) expects the single DNS SAN
+`laptop.nodes.example.com` and explicit `clientAuth` usage. The `router`
+device needs its own certificate with `router.nodes.example.com`, a
+different private key and the same gateway name.
+
+```json
+{
+  "outbounds": {
+    "office": {
+      "address": "192.0.2.10:443",
+      "server_name": "vpn.example.com",
+      "client_certificate_file": "/etc/caddy/vpn/laptop-chain.pem",
+      "client_key_file": "/etc/caddy/vpn/laptop.key",
+      "protocols": ["h3", "quic", "h2"]
+    }
+  },
+  "default_outbound": "office",
+  "http_listen": "127.0.0.1:8080"
+}
+```
+
+Replace the example address. `server_name` selects the gateway SNI,
+certificate name and HTTP authority. Put the node leaf first in the PEM
+chain followed by intermediates. Protect the PEM private key so only the
+service account can read it. For a privately issued **server** certificate
+add `"ca_file": "/etc/caddy/vpn/gateway-ca.pem"` to the outbound.
+The gateway's `client_ca_file` is a separate trust decision.
+
+```sh
+bin/caddy-vpn-client --config /etc/caddy/vpn/client-mtls.json validate
+bin/caddy-vpn-client --config /etc/caddy/vpn/client-mtls.json run
+```
+
+For the embedded Go client, load the same file in the global options:
+
+```caddyfile
+{
+    vpn {
+        client workstation {
+            config /etc/caddy/vpn/client-mtls.json
+        }
+    }
+}
+```
+
+Each outbound accepts a cert/key pair or one token source. Mixing them
+fails validation. Certificate mode sends neither a Bearer header nor an
+Open token. A gateway that skips the TLS certificate request is rejected
+before Open. A disconnect between client authentication and the first H2
+server data leaves authentication unconfirmed and stops fallback.
+Each new dial reads the files again. Rotate the pair together
+and reconnect existing sessions when the new identity must take effect.
+If the paths change, remove and reload the embedded client before adding
+its replacement, or restart Caddy. See [gateway rotation and revocation](README.md#reload-and-shutdown).
 
 ## Embedded client startup and recovery
 
@@ -86,7 +147,8 @@ assigned addresses, routes and DNS settings from the server. The examples use
 | `outbounds` | Named endpoints, each with `address`, `server_name`, credentials and an ordered `protocols` list |
 | `address` | Actual dial destination, explicitly including the port |
 | `server_name` | Certificate name, SNI, and HTTP authority; required even when dialing a numeric IP |
-| `token_env` / `token` | Exactly one credential source; environment variables are preferable |
+| `token_env` / `token` | Token mode uses exactly one source. Prefer an environment variable. |
+| `client_certificate_file` / `client_key_file` | Go mTLS mode requires both PEM files and a DNS `server_name`. Applies to all protocols on this outbound. |
 | `ca_file` | Optional additional PEM CA roots; public roots remain enabled; certificate validation cannot be disabled |
 | `allow_ping_from` | Optional single peer IP on an outbound. Permits that peer to initiate ICMP echo requests to an explicitly configured local TUN address assigned by the same session. |
 | `protocols` | Defaults to `quic`, `h3`, `h2` in that order |
@@ -215,6 +277,10 @@ HTTP/3 still uses QUIC and UDP. Trying H3 can help when an endpoint or middlebox
 supports HTTP/3 but not the native ALPN. A network blocking UDP requires H2.
 Fallback is selected before opening an authenticated flow. Certificate,
 authentication, and destination-policy failures are terminal for that request.
+This includes remote TLS client-certificate alerts, local key loading
+errors, HTTP 400/403 and native authentication refusal. These errors do
+not promote a fallback member such as DIRECT. An unsupported ALPN or a
+blocked UDP path can still select another configured transport before Open.
 
 The default inner MTU is 1280 and the QUIC initial packet size is 1400. A path
 must support the chosen DATAGRAM payload. Oversized packets are never silently
@@ -224,8 +290,9 @@ guarantee that established TCP connections survive an address/transport change.
 
 The default Go 1.26 and 1.27 client builds both support `h2-capsule` without
 extra build tags. On Go 1.27 the IP and UDP client checks the gateway's
-Extended CONNECT setting before sending credentials on a dedicated HTTP/2
-connection. A missing reply after CONNECT never triggers a second attempt
+Extended CONNECT setting before sending a Bearer token or a request on a
+dedicated HTTP/2 connection. TLS client certificates are exchanged in the
+preceding handshake. A missing reply after CONNECT never triggers a second attempt
 over another transport.
 
 On the **Caddy server**, Go's Extended CONNECT implementation requires the
