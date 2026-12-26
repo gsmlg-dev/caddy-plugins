@@ -1,7 +1,7 @@
 //! HTTPS forward proxy for embedded TCP clients. The CONNECT authority is
 //! independent of the TLS identity. No VPN token or direct route is involved.
 use super::{
-    Dialer, ProtectionFailed, Stream, TaskGuard,
+    Dialer, ProtectionFailed, Stream, TaskGuard, TcpTransport,
     http::{H3Request, TcpResponse, bridge_h2, bridge_h3},
     settings::Observed,
     tls_with_ca,
@@ -181,12 +181,20 @@ impl ForwardProxy {
     /// Drop this future to cancel setup, or drop the returned stream to cancel
     /// a tunnel. A submitted CONNECT is never retried.
     pub async fn connect(&self, target: &str) -> Result<Tunnel, ConnectError> {
+        self.connect_with_transport(target, &mut None).await
+    }
+
+    pub(crate) async fn connect_with_transport(
+        &self,
+        target: &str,
+        selected: &mut Option<TcpTransport>,
+    ) -> Result<Tunnel, ConnectError> {
         let mut selection = Selection {
             transport: Transport::H3,
             fallback: None,
         };
         let result = self
-            .open(target, &mut selection)
+            .open(target, &mut selection, selected)
             .await
             .map(|stream| Tunnel { stream, selection })
             .map_err(|kind| ConnectError { selection, kind });
@@ -196,7 +204,12 @@ impl ForwardProxy {
         result
     }
 
-    async fn open(&self, target: &str, selection: &mut Selection) -> Result<Stream, Failure> {
+    async fn open(
+        &self,
+        target: &str,
+        selection: &mut Selection,
+        selected: &mut Option<TcpTransport>,
+    ) -> Result<Stream, Failure> {
         if !valid_authority(target) {
             return Err(Failure::InvalidTarget);
         }
@@ -231,6 +244,9 @@ impl ForwardProxy {
         // no path from send_request, a status or a stream error back to here.
         let reason = match ready {
             Ok(connection) => {
+                // The subscription tracks attempts. Listener events report
+                // only a transport actually selected for submission.
+                *selected = Some(TcpTransport::H3);
                 return timeout(self.timeout, Self::submit_h3(connection, request))
                     .await
                     .unwrap_or(Err(Failure::Submitted));
@@ -246,6 +262,7 @@ impl ForwardProxy {
         let (sender, driver) = timeout(self.timeout, self.prepare_h2(addresses))
             .await
             .map_err(|_| Failure::Timeout)??;
+        *selected = Some(TcpTransport::H2);
         timeout(self.timeout, Self::submit_h2(sender, driver, request))
             .await
             .unwrap_or(Err(Failure::Submitted))

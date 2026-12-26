@@ -141,6 +141,49 @@ H3 handshake deadline. Press Ctrl-C to stop both listeners.
 cargo run --locked -p gsmlg-vpn-client --example forward_proxy -- 192.0.2.10:443 proxy.example.org
 ```
 
+## Observing HTTP proxy requests
+
+Use `inbound::http_proxy_with_events` with an `Arc<Engine>` or
+`Arc<ForwardProxy>`. The original `inbound::http_proxy` needs no channel.
+Allocate a separate channel for each listener whose traffic you want to
+observe. Treat destination names as sensitive data.
+
+```rust,ignore
+use gsmlg_vpn_client::inbound::{self, HttpProxyEvent};
+use tokio::sync::broadcast::{self, error::RecvError};
+
+let (tx, mut rx) = broadcast::channel::<HttpProxyEvent>(256);
+let serve = inbound::http_proxy_with_events(outbound, listener, tx);
+let observe = async {
+    loop {
+        match rx.recv().await {
+            Ok(event) => record_open(event),
+            Err(RecvError::Lagged(count)) => record_missed_requests(count),
+            Err(RecvError::Closed) => break,
+        }
+    }
+};
+let (result, ()) = tokio::join!(serve, observe);
+result?;
+```
+
+Each valid request produces one event when its upstream open completes,
+including failures and simultaneous requests to the same destination.
+The event carries the parsed host (bare IPv6), effective port (80 by default
+for HTTP), `HttpRequestKind`, `Option<TcpTransport>`, a typed
+`Result<(), HttpProxyFailure>` and a monotonic `Duration`. The duration
+includes routing, handshakes and fallback. It ends before HTTP forwarding
+or CONNECT relay. A successful open says nothing about the origin response.
+
+`H3`, `Quic`, `H2` and `Direct` identify the route used for that open.
+An early failure can leave the transport `None`. A rejected forward proxy
+CONNECT retains its HTTP status in `HttpProxyFailure::Forward(Failure::Rejected(status))`.
+The event contains no headers, credentials, path, query, body or error text.
+Probes, SOCKS, other listeners, malformed requests and cancelled pending
+opens do not emit events here. Slow readers get a missed count and can
+resume at the oldest retained event. Dropping the receiver leaves traffic
+unaffected. Keep blocking log output off the listener runtime.
+
 ## Rules, groups and DNS
 
 Supported matchers are `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`, `SRC-IP-CIDR`, `DST-PORT`, `NETWORK`, `INBOUND`, `RULE-SET`, and `MATCH`. Rules are evaluated in order. `direct` and `reject` are reserved case-insensitive actions; named outbounds retain case. Rule sets contain matchers only. Cycles, excessive nesting, invalid domains and malformed port lists are rejected during validation.
@@ -191,7 +234,11 @@ The test suite includes shared Go/Rust rule and wire fixtures, byte-exact IPv4/I
 cd ..
 VPN_RUST_CLIENT="$PWD/rust/target/debug/gsmlg-vpn" go test -race -count=1 -run TestRustTransports -v ./vpn/integration
 cargo build --locked --manifest-path rust/Cargo.toml -p gsmlg-vpn-client --example forward_proxy
-FORWARD_PROXY_RUST="$PWD/rust/target/debug/examples/forward_proxy" go test -race -count=1 -run TestRustForwardProxy -v ./forwardproxy/handler
+export FORWARD_PROXY_RUST="$PWD/rust/target/debug/examples/forward_proxy"
+HTTP_EVENTS_RUST=$(cargo test --locked --manifest-path rust/Cargo.toml --test http_events --no-run --message-format=json |
+  jq -er 'select(.target.name == "http_events" and .executable != null) | .executable')
+export HTTP_EVENTS_RUST
+go test -race -count=1 -run '^TestRust(ForwardProxy|HTTPProxyEvents)$' -v ./forwardproxy/handler ./vpn/integration
 ```
 
 Kernel TUN setup and administrator firewall/NAT behavior require a privileged host test. The in-memory device tests exercise the actual packet router without pretending to validate host routing or network privileges.

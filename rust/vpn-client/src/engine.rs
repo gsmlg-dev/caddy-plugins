@@ -1,7 +1,7 @@
 use crate::{
     config::{Config, split_host_port},
     dialer::Dialer,
-    transport::{self, PacketTunnel, Remote, Stream},
+    transport::{self, PacketTunnel, Remote, Stream, TcpTransport},
 };
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -24,6 +24,10 @@ pub struct Health {
     pub latency_ms: u64,
     pub protocol: String,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("traffic rejected by routing policy")]
+pub(crate) struct PolicyRejected;
 
 #[cfg(test)]
 mod tests {
@@ -393,7 +397,7 @@ impl Engine {
         let mut errors = vec![];
         for candidate in self.candidates(name) {
             if candidate == "reject" {
-                bail!("traffic rejected by routing policy");
+                return Err(PolicyRejected.into());
             }
             // A manually managed primary already has an association. Even a
             // fallback group must never establish a replacement for it.
@@ -439,16 +443,42 @@ impl Engine {
     }
 
     pub async fn tcp(&self, meta: &Metadata, target: &str) -> Result<Stream> {
+        self.tcp_with_transport(meta, target, &mut None).await
+    }
+    pub(crate) async fn tcp_with_transport(
+        &self,
+        meta: &Metadata,
+        target: &str,
+        selected: &mut Option<TcpTransport>,
+    ) -> Result<Stream> {
         let decision = self.policy.decide(meta);
-        self.tcp_via(&decision.outbound, target).await
+        self.tcp_via_with_transport(&decision.outbound, target, selected)
+            .await
     }
     pub async fn tcp_via(&self, outbound: &str, target: &str) -> Result<Stream> {
+        self.tcp_via_with_transport(outbound, target, &mut None)
+            .await
+    }
+    async fn tcp_via_with_transport(
+        &self,
+        outbound: &str,
+        target: &str,
+        selected: &mut Option<TcpTransport>,
+    ) -> Result<Stream> {
         let (_, remote) = self.select(outbound).await?;
         if let Some(remote) = remote {
+            // Keep the selection even if this exact stream open fails.
+            *selected = match remote.protocol() {
+                "h3" => Some(TcpTransport::H3),
+                "quic" => Some(TcpTransport::Quic),
+                "h2" => Some(TcpTransport::H2),
+                _ => None,
+            };
             tokio::time::timeout(Duration::from_secs(15), remote.tcp(target))
                 .await
                 .context("VPN TCP open timeout")?
         } else {
+            *selected = Some(TcpTransport::Direct);
             let socket = tokio::time::timeout(Duration::from_secs(15), async {
                 let (target, dns) = self.direct_target(target).await?;
                 crate::platform::tcp_with_dialer(

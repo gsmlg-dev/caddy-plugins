@@ -19,6 +19,15 @@ pub trait ByteStream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> ByteStream for T {}
 pub type Stream = Box<dyn ByteStream>;
 
+/// The transport selected for an individual TCP open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpTransport {
+    H3,
+    Quic,
+    H2,
+    Direct,
+}
+
 pub struct TaskGuard(pub Vec<tokio::task::JoinHandle<()>>);
 impl Drop for TaskGuard {
     fn drop(&mut self) {

@@ -99,7 +99,11 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --manifest-path rust/Cargo.toml --all --check
       - name: Test Rust
-        run: cargo test --locked --manifest-path rust/Cargo.toml --workspace
+        run: |
+          cargo test --locked --manifest-path rust/Cargo.toml --workspace
+          events=$(cargo test --locked --manifest-path rust/Cargo.toml --test http_events --no-run --message-format=json |
+            jq -er 'select(.target.name == "http_events" and .executable != null) | .executable')
+          echo "HTTP_EVENTS_RUST=$events" >> "$GITHUB_ENV"
       - name: Build both clients
         run: |
           cargo build --locked --manifest-path rust/Cargo.toml -p gsmlg-vpn-client --bins --example forward_proxy

@@ -319,6 +319,7 @@ pub(crate) struct HttpTarget<'a> {
     pub address: String,
     pub authority: &'a str,
     pub host: String,
+    pub port: u16,
 }
 
 impl<'a> HttpTarget<'a> {
@@ -342,6 +343,7 @@ impl<'a> HttpTarget<'a> {
             address,
             authority,
             host,
+            port,
         })
     }
 }

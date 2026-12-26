@@ -1,5 +1,7 @@
+pub use crate::transport::TcpTransport;
 use crate::{
-    engine::Engine,
+    dialer::ProtectionFailed,
+    engine::{Engine, PolicyRejected},
     forward_proxy::{ConnectError, Failure, ForwardProxy},
     transport::{Stream, TaskGuard},
 };
@@ -9,12 +11,12 @@ use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, broadcast, mpsc},
     task::JoinSet,
 };
 
@@ -44,15 +46,23 @@ impl ProxyOutbound {
         matches!(self, Self::Vpn(_))
     }
 
-    async fn tcp(&self, target: &str, peer: SocketAddr, inbound: &str) -> Result<Stream> {
+    async fn tcp(
+        &self,
+        target: &str,
+        peer: SocketAddr,
+        inbound: &str,
+        selected: &mut Option<TcpTransport>,
+    ) -> Result<Stream> {
         match self {
             Self::Vpn(engine) => {
                 let mut meta = engine.metadata(target, "tcp", inbound)?;
                 meta.src_ip = peer.ip().to_string();
                 meta.src_port = peer.port();
-                engine.tcp(&meta, target).await
+                engine.tcp_with_transport(&meta, target, selected).await
             }
-            Self::Forward(proxy) => Ok(proxy.connect(target).await?.stream),
+            Self::Forward(proxy) => {
+                Ok(proxy.connect_with_transport(target, selected).await?.stream)
+            }
         }
     }
 }
@@ -62,7 +72,86 @@ pub async fn socks(outbound: impl Into<ProxyOutbound>, listener: TcpListener) ->
 }
 
 pub async fn http_proxy(outbound: impl Into<ProxyOutbound>, listener: TcpListener) -> Result<()> {
-    listen(outbound.into(), listener, http_connection).await
+    listen(outbound.into(), listener, |outbound, stream, peer| {
+        http_connection(outbound, stream, peer, None)
+    })
+    .await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpRequestKind {
+    /// An absolute-form HTTP request, regardless of method.
+    Http,
+    /// A CONNECT tunnel with an explicit port.
+    Connect,
+}
+
+/// A failed open. No error text or response body is retained.
+/// These categories are for observation only, not retry decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpProxyFailure {
+    /// A forward proxy failure, including a rejected CONNECT status.
+    Forward(Failure),
+    /// The VPN engine selected the reject action.
+    Policy,
+    /// The host refused to protect an engine socket.
+    Protection,
+    /// The VPN or direct TCP open timed out.
+    Timeout,
+    /// The engine could not select a transport, including handshake failures.
+    Unavailable,
+    /// The selected VPN or direct transport could not open the stream.
+    Open,
+}
+
+impl HttpProxyFailure {
+    fn from_open(error: &anyhow::Error, selected: Option<TcpTransport>) -> Self {
+        if let Some(error) = error.downcast_ref::<ConnectError>() {
+            Self::Forward(error.kind)
+        } else if error.is::<PolicyRejected>() {
+            Self::Policy
+        } else if error.chain().any(|cause| cause.is::<ProtectionFailed>()) {
+            Self::Protection
+        } else if error.is::<tokio::time::error::Elapsed>() {
+            Self::Timeout
+        } else if selected.is_none() {
+            Self::Unavailable
+        } else {
+            Self::Open
+        }
+    }
+}
+
+/// One completed upstream open, before relaying the request or tunnel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpProxyEvent {
+    /// Destination only, without IPv6 brackets, userinfo, path or query.
+    pub host: String,
+    /// Effective destination port, including the default port for HTTP.
+    pub port: u16,
+    pub kind: HttpRequestKind,
+    /// None if no transport was selected, e.g. a failed handshake.
+    pub transport: Option<TcpTransport>,
+    /// Success means a stream opened. No origin response has been read yet.
+    pub result: std::result::Result<(), HttpProxyFailure>,
+    /// Monotonic time from dispatch through routing, negotiation and open.
+    pub elapsed: Duration,
+}
+
+/// Like [`http_proxy`], with nonblocking events scoped to this listener.
+/// Create a dedicated [`broadcast::channel`] for each listener. Slow receivers
+/// get [`broadcast::error::RecvError::Lagged`] with the missed event count.
+/// Invalid requests and connections cancelled before open completes produce
+/// no event. Dropping all receivers does not stop the listener.
+pub async fn http_proxy_with_events(
+    outbound: impl Into<ProxyOutbound>,
+    listener: TcpListener,
+    events: broadcast::Sender<HttpProxyEvent>,
+) -> Result<()> {
+    listen(outbound.into(), listener, |outbound, stream, peer| {
+        http_connection(outbound, stream, peer, Some(events.clone()))
+    })
+    .await
 }
 
 async fn listen<F, Fut>(outbound: ProxyOutbound, listener: TcpListener, handle: F) -> Result<()>
@@ -121,7 +210,7 @@ async fn socks_connection(
     .await??;
     match (command, outbound) {
         (1, outbound) => {
-            let mut remote = match outbound.tcp(&target, peer, "socks").await {
+            let mut remote = match outbound.tcp(&target, peer, "socks", &mut None).await {
                 Ok(r) => r,
                 Err(error) => {
                     stream.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
@@ -242,6 +331,7 @@ async fn http_connection(
     outbound: ProxyOutbound,
     mut stream: TcpStream,
     peer: SocketAddr,
+    events: Option<broadcast::Sender<HttpProxyEvent>>,
 ) -> Result<()> {
     stream.set_nodelay(true)?;
     let mut head = Vec::with_capacity(1024);
@@ -260,9 +350,9 @@ async fn http_connection(
     request.parse(&head)?;
     let method = request.method.context("HTTP method missing")?;
     let path = request.path.context("HTTP target missing")?;
-    let (target, forward) = if method == "CONNECT" {
-        crate::config::split_host_port(path)?;
-        (path.to_owned(), None)
+    let (target, host, port, forward) = if method == "CONNECT" {
+        let (host, port) = crate::config::split_host_port(path)?;
+        (path.to_owned(), host, port, None)
     } else {
         let uri: http::Uri = path.parse()?;
         if uri.scheme_str() != Some("http") {
@@ -281,9 +371,29 @@ async fn http_connection(
         )
         .into_bytes();
         let body = plain::headers(request.headers, &mut out)?;
-        (target.address, Some((out, body)))
+        (target.address, target.host, target.port, Some((out, body)))
     };
-    let mut remote = match outbound.tcp(&target, peer, "http").await {
+    let observer = events.map(|tx| (tx, Instant::now()));
+    let mut transport = None;
+    let opened = outbound.tcp(&target, peer, "http", &mut transport).await;
+    if let Some((tx, started)) = observer {
+        let _ = tx.send(HttpProxyEvent {
+            elapsed: started.elapsed(),
+            host,
+            port,
+            kind: if forward.is_some() {
+                HttpRequestKind::Http
+            } else {
+                HttpRequestKind::Connect
+            },
+            transport,
+            result: opened
+                .as_ref()
+                .map(|_| ())
+                .map_err(|e| HttpProxyFailure::from_open(e, transport)),
+        });
+    }
+    let mut remote = match opened {
         Ok(v) => v,
         Err(error) => {
             // Upstream credentials belong to the host. Do not challenge

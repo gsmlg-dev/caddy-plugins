@@ -387,6 +387,40 @@ func TestCertificateAndAuthenticationAreTerminal(t *testing.T) {
 	}
 }
 
+func TestRustHTTPProxyEvents(t *testing.T) {
+	binary := os.Getenv("HTTP_EVENTS_RUST")
+	if binary == "" {
+		t.Skip("set HTTP_EVENTS_RUST to the Rust http_events integration test executable")
+	}
+	for _, test := range []struct {
+		want      string
+		protocols []string
+	}{
+		{"H3", []string{"h3", "quic", "h2"}},
+		{"Quic", []string{"quic", "h2"}},
+		{"H2", []string{"h3", "quic", "h2"}},
+	} {
+		t.Run(test.want, func(t *testing.T) {
+			remote := startEndpoint(t, test.want != "H2")
+			remote.Protocols = test.protocols
+			if test.want == "H2" {
+				remote.DialTimeoutMS = 500
+			}
+			cfg, err := json.Marshal(client.Config{Outbounds: map[string]client.Remote{"edge": remote}, DefaultOutbound: "edge"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, binary, "--ignored", "--exact", "live_upstream")
+			cmd.Env = append(os.Environ(), "TEST_TRANSPORT="+test.want, "TEST_VPN_CONFIG="+string(cfg))
+			if out, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(out, []byte("1 passed")) {
+				t.Fatalf("Rust HTTP observer: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
 func TestRustTransports(t *testing.T) {
 	binaryPath := os.Getenv("VPN_RUST_CLIENT")
 	if binaryPath == "" {

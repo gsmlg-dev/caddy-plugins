@@ -354,6 +354,26 @@ func TestRustForwardProxy(t *testing.T) {
 			if requests.Load() != 7 || dials.Load() != 4 {
 				t.Fatalf("CONNECTs %d, origin dials %d, want 7 and 4", requests.Load(), dials.Load())
 			}
+			t.Run("http-events", func(t *testing.T) {
+				binary := os.Getenv("HTTP_EVENTS_RUST")
+				if binary == "" {
+					t.Skip("set HTTP_EVENTS_RUST to the Rust http_events integration test executable")
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, binary, "--ignored", "--exact", "live_upstream")
+				cmd.Env = append(os.Environ(), "TEST_TRANSPORT="+protocol, "TEST_PROXY_ADDRESS="+addr,
+					"TEST_PROXY_CA="+ca, "TEST_PROXY_PASSWORD="+fixturePassword)
+				if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "1 passed") {
+					t.Fatalf("Rust HTTP observer: %v\n%s", err, out)
+				}
+				if requests.Load() != 11 || dials.Load() != 7 {
+					t.Fatalf("unexpected CONNECT replay or missing open: requests=%d dials=%d", requests.Load(), dials.Load())
+				}
+				for range 3 {
+					accept(t).Close()
+				}
+			})
 			if protocol == "H3" && tcpAccepts.Load() != 0 {
 				t.Fatalf("unexpected TCP fallback: %d", tcpAccepts.Load())
 			}
