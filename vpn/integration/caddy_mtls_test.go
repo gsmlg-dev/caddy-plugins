@@ -262,7 +262,8 @@ func TestCaddyBinaryMTLSManagedCertificate(t *testing.T) {
 	addresses := unusedTCPAddresses(t, 2)
 	address, admin := addresses[0], addresses[1]
 	cfg := map[string]any{
-		"admin": map[string]any{"listen": admin},
+		"admin":   map[string]any{"listen": admin},
+		"logging": map[string]any{"logs": map[string]any{"default": map[string]any{"level": "DEBUG"}}},
 		"apps": map[string]any{
 			"pki": map[string]any{"certificate_authorities": map[string]any{"local": map[string]any{"install_trust": false}}},
 			"tls": map[string]any{"automation": map[string]any{"policies": []any{
@@ -281,16 +282,25 @@ func TestCaddyBinaryMTLSManagedCertificate(t *testing.T) {
 	defer cancel()
 	waitCaddyAdmin(t, ctx, admin)
 	root := filepath.Join(dir, "data", "caddy", "pki", "authorities", "local", "root.crt")
-	issued := filepath.Join(dir, "data", "caddy", "certificates", "local", "vpn.test", "vpn.test.crt")
+	// CertMagic writes the certificate before installing it in the TLS cache.
+	// Wait for the cache event so the first actual handshake still has to succeed.
+	logPath := filepath.Join(dir, "caddy.log")
 	for {
-		if _, err := os.Stat(issued); err == nil {
+		log, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(log), "cached_managed_cert") {
 			break
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatal("Caddy did not issue the test certificate")
+			t.Fatal("Caddy did not cache the test certificate")
 		case <-time.After(10 * time.Millisecond):
 		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "data", "caddy", "certificates", "local", "vpn.test", "vpn.test.crt")); err != nil {
+		t.Fatal(err)
 	}
 	target := udpEcho(t)
 	for _, profile := range []string{"quic", "h3"} {
