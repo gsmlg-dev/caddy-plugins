@@ -44,8 +44,8 @@ This repository is public. Remote builds do not require GitHub credentials or
 Select a plugin, several plugins with repeated `--with`, or the aggregate package:
 
 ```sh
-xcaddy build v2.11.9 --with github.com/gsmlg-dev/caddy-plugins/adminui@v0.6.0
-xcaddy build v2.11.9 --with github.com/gsmlg-dev/caddy-plugins/all@v0.6.0
+xcaddy build v2.11.9 --with github.com/gsmlg-dev/caddy-plugins/adminui@v0.7.0
+xcaddy build v2.11.9 --with github.com/gsmlg-dev/caddy-plugins/all@v0.7.0
 ```
 
 For development, run from the repository root and replace the **root module**:
@@ -94,6 +94,11 @@ buildable at migration time. The original IP Location draft is preserved under
 
 ## Releases
 
+The [Rust HTTP listener](rust/README.md#observing-http-proxy-requests) in
+v0.7.0 optionally reports each VPN or forward proxy TCP open. Pin the Git
+tag or revision when embedding `gsmlg-vpn-client`. Its workspace package
+version remains `0.1.0`.
+
 [VPN node certificates](vpn/README.md#two-nodes-with-mtls) are available in v0.6.0
 for the server, standalone Go client and embedded Caddy client. Token endpoints
 remain compatible with existing authenticated clients, including Rust clients.
@@ -101,10 +106,10 @@ Discovery now requires authentication in both modes. Unauthenticated requests
 reaching the VPN handler receive HTTP 400. Update anonymous health checks before
 upgrading and review the [Token migration guide](vpn/README.md#token-authentication-and-migration).
 
-Repository-level tags such as [v0.6.0](https://github.com/gsmlg-dev/caddy-plugins/releases/tag/v0.6.0)
+Repository-level tags such as [v0.7.0](https://github.com/gsmlg-dev/caddy-plugins/releases/tag/v0.7.0)
 version the entire Go module. The release workflow checks the local source
 before tagging, then builds the archives from the published module. Run
-`./scripts/check-builds.sh v0.6.0` to verify the tagged builds and their
+`./scripts/check-builds.sh v0.7.0` to verify the tagged builds and their
 embedded plugin version. Omit the version to test the local checkout.
 
 ## Licenses
