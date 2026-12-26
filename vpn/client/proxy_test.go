@@ -25,7 +25,7 @@ type localProxyDialer struct {
 	sessions chan *localProxyPacket
 }
 
-func (d *localProxyDialer) dialContextFrom(ctx context.Context, network, target, inbound string, peer netip.AddrPort) (net.Conn, error) {
+func (d *localProxyDialer) DialContextFrom(ctx context.Context, network, target, inbound string, peer netip.AddrPort) (net.Conn, error) {
 	d.mu.Lock()
 	d.inbounds = append(d.inbounds, inbound)
 	d.targets = append(d.targets, target)
@@ -34,7 +34,7 @@ func (d *localProxyDialer) dialContextFrom(ctx context.Context, network, target,
 	return (&net.Dialer{}).DialContext(ctx, network, target)
 }
 
-func (d *localProxyDialer) dialUDPFrom(ctx context.Context, target, inbound string, peer netip.AddrPort) (PacketSession, error) {
+func (d *localProxyDialer) DialUDPFrom(ctx context.Context, target, inbound string, peer netip.AddrPort) (PacketSession, error) {
 	d.mu.Lock()
 	d.inbounds = append(d.inbounds, inbound)
 	d.targets = append(d.targets, target)

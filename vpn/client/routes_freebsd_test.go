@@ -29,3 +29,16 @@ func TestFreeBSDPrepareRoutes(t *testing.T) {
 		t.Fatal("silently ignored egress_interface")
 	}
 }
+
+func TestFreeBSDRecoveredEndpointProtectsSplitTunnel(t *testing.T) {
+	c := &Client{applied: device.Config{Configure: true, Routes: []string{"192.0.2.0/24"}}}
+	if err := c.protectEndpoint(t.Context(), netip.MustParseAddr("192.0.2.9")); err == nil || len(c.splitPeers) != 0 {
+		t.Fatal("recovered outer endpoint would recurse through current TUN")
+	}
+	if err := c.protectEndpoint(t.Context(), netip.MustParseAddr("203.0.113.3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.checkTUNRoutes(device.Config{Configure: true, Routes: []string{"203.0.113.0/24"}}); err == nil {
+		t.Fatal("new TUN routes could capture recovered endpoint")
+	}
+}

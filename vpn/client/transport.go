@@ -138,7 +138,8 @@ type PacketSession interface {
 type connection struct {
 	protocol             string
 	q                    *quic.Conn
-	h3                   *http3.ClientConn
+	native               *quic.Stream
+	h3                   *http3.RequestStream
 	h3Transport          *http3.Transport
 	h2                   h2Client
 	tcp                  net.Conn
@@ -281,18 +282,32 @@ func connect(ctx context.Context, r Remote, tc *tls.Config, mode string) (*conne
 			if err == nil && !c.q.ConnectionState().SupportsDatagrams.Remote {
 				err = errors.New("peer has no QUIC DATAGRAM support")
 			}
+			// Stream allocation sends no Open or request headers. Keep it inside
+			// the transport budget, where a temporary failure can still fall back.
+			if err == nil && p == "quic" {
+				c.native, err = c.q.OpenStreamSync(dialCtx)
+			}
 			if err == nil && p == "h3" {
 				c.h3Transport = &http3.Transport{EnableDatagrams: true}
-				c.h3 = c.h3Transport.NewClientConn(c.q)
+				h3 := c.h3Transport.NewClientConn(c.q)
 				select {
-				case <-c.h3.ReceivedSettings():
-					if !c.h3.Settings().EnableDatagrams || !c.h3.Settings().EnableExtendedConnect {
+				case <-h3.ReceivedSettings():
+					if !h3.Settings().EnableDatagrams || !h3.Settings().EnableExtendedConnect {
 						err = errors.New("peer lacks HTTP/3 DATAGRAM or Extended CONNECT")
 					}
 				case <-dialCtx.Done():
 					err = dialCtx.Err()
-				case <-c.h3.Context().Done():
-					err = context.Cause(c.h3.Context())
+				case <-h3.Context().Done():
+					err = context.Cause(h3.Context())
+				}
+				if err == nil {
+					c.h3, err = h3.OpenRequestStream(dialCtx)
+				}
+			}
+			// HTTP/3 may wrap the underlying QUIC close in a protocol error.
+			if err != nil && c.q != nil {
+				if cause := context.Cause(c.q.Context()); isAuthenticationError(cause) {
+					err = cause
 				}
 			}
 		}
@@ -304,6 +319,9 @@ func connect(ctx context.Context, r Remote, tc *tls.Config, mode string) (*conne
 		err = c.failure(err)
 		if isAuthenticationError(err) {
 			return nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		failures = append(failures, fmt.Errorf("%s: %w", p, err))
 	}
@@ -351,13 +369,12 @@ func isAuthenticationError(err error) bool {
 
 // Native control I/O has no context parameter. Interrupt both directions on
 // cancellation and retire the callback before handing off a live stream.
-func openNative(parent context.Context, conn *quic.Conn, r Remote, o protocol.Open) (*quic.Stream, protocol.Reply, error) {
+func openNative(parent context.Context, stream *quic.Stream, r Remote, o protocol.Open) (protocol.Reply, error) {
 	ctx, cancel := context.WithTimeout(parent, time.Duration(r.DialTimeoutMS)*time.Millisecond)
 	defer cancel()
 	var reply protocol.Reply
-	stream, err := conn.OpenStreamSync(ctx)
-	if err != nil {
-		return nil, reply, err
+	if err := ctx.Err(); err != nil {
+		return reply, err
 	}
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
@@ -365,22 +382,20 @@ func openNative(parent context.Context, conn *quic.Conn, r Remote, o protocol.Op
 		stream.CancelWrite(0)
 		close(done)
 	})
-	if err = protocol.WriteControl(stream, o); err == nil {
+	err := protocol.WriteControl(stream, o)
+	if err == nil {
 		err = protocol.ReadControl(stream, &reply)
 	}
 	if !stop() {
 		<-done
 	}
 	if ctx.Err() != nil {
-		return nil, reply, ctx.Err()
+		return reply, ctx.Err()
 	}
 	if err == nil {
 		err = protocol.ValidateReply(o, reply)
 	}
-	if err != nil {
-		return nil, reply, err
-	}
-	return stream, reply, nil
+	return reply, err
 }
 
 // DialPacket opens an IP or UDP association. A separate connection per
@@ -428,11 +443,11 @@ func dialPacket(ctx context.Context, remote Remote, mode, target string, mtu int
 		}
 	}()
 	if c.protocol == "quic" {
-		str, reply, err := openNative(life, c.q, r, o)
+		reply, err := openNative(life, c.native, r, o)
 		if err != nil {
 			return nil, err
 		}
-		s.stream = str
+		s.stream = c.native
 		s.info = reply
 	} else {
 		stream, reply, err := openHTTP(life, c, r, o)
@@ -510,9 +525,7 @@ func (s *packetSession) startDiscovery(cfg *mdns.Config) error {
 				if !ok {
 					return
 				}
-				s.writeMu.Lock()
-				err := protocol.WriteCapsule(s.stream, protocol.CapsuleMDNS, frame)
-				s.writeMu.Unlock()
+				err := s.writeCapsule(s.ctx, protocol.CapsuleMDNS, frame)
 				if err != nil {
 					s.fail(err)
 					return
@@ -581,6 +594,9 @@ func (s *packetSession) WritePacket(ctx context.Context, p []byte) error {
 	if err != nil {
 		return err
 	}
+	if s.conn.protocol == "h2" {
+		return s.writeCapsule(ctx, protocol.CapsuleDatagram, data)
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	switch s.conn.protocol {
@@ -588,14 +604,21 @@ func (s *packetSession) WritePacket(ctx context.Context, p []byte) error {
 		err = s.conn.q.SendDatagram(data)
 	case "h3":
 		err = s.stream.(*httpStream).h3.SendDatagram(data)
-	case "h2":
-		err = protocol.WriteCapsule(s.stream, protocol.CapsuleDatagram, data)
 	}
 	if err != nil {
 		s.fail(err)
 	}
 	return err
 }
+func (s *packetSession) writeCapsule(ctx context.Context, kind uint64, payload []byte) error {
+	if h2, ok := s.conn.h2.(*packetH2); ok {
+		return h2.writeCapsule(ctx, kind, payload)
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return protocol.WriteCapsule(s.stream, kind, payload)
+}
+
 func (s *packetSession) Close() error {
 	s.once.Do(func() {
 		s.cancel()
@@ -855,10 +878,7 @@ func openHTTP(ctx context.Context, c *connection, r Remote, o protocol.Open) (*h
 	defer timer.Stop()
 	var resp *http.Response
 	if c.protocol == "h3" {
-		s.h3, err = c.h3.OpenRequestStream(life)
-		if err != nil {
-			return nil, protocol.Reply{}, err
-		}
+		s.h3 = c.h3
 		s.writer = s.h3
 		// SendRequestHeader writes only the headers. A nil Body makes
 		// quic-go advertise Content-Length: 0 for our streaming POST.
@@ -919,10 +939,9 @@ func DialTCP(ctx context.Context, remote Remote, target string) (net.Conn, error
 	}
 	var stream io.ReadWriteCloser
 	if c.protocol == "quic" {
-		var str *quic.Stream
-		str, _, err = openNative(ctx, c.q, r, o)
+		_, err = openNative(ctx, c.native, r, o)
 		if err == nil {
-			stream = str
+			stream = c.native
 		}
 	} else {
 		var hs *httpStream

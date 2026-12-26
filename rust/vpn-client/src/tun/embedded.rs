@@ -39,9 +39,7 @@ pub(super) fn configuration(engine: &Engine, name: &str, info: &Reply) -> Result
         configure: false,
     });
     let outbound = engine
-        .config
-        .outbounds
-        .get(name)
+        .outbound(name)
         .context("unknown primary VPN outbound")?;
     effective_config(&local, info, outbound)
 }

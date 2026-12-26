@@ -102,10 +102,15 @@ and Rust commands retain their own startup and exit behavior.
 
 - **Proxy only** (omit `tun`). Local listeners can start without connecting to
   a gateway. A request or a configured health check can trigger a connection.
-- **With a TUN**, including `configure: false`. The client pins endpoint
-  addresses, opens the primary IP session and prepares the device before
-  opening its own SOCKS, HTTP and DNS listeners. Other named clients start
-  independently.
+- **With a TUN**, including `configure: false`. The Go client spends up to
+  three seconds resolving gateway names in parallel. It can start with a
+  reachable VPN member of the primary group even if other names fail.
+  Unresolved nodes remain unavailable until a retry succeeds and their
+  routes are protected. DNS failure alone cannot select DIRECT. With no
+  usable primary, the embedded client retries startup. The standalone
+  command returns an error. The client opens its own SOCKS, HTTP and DNS
+  listeners after it establishes the primary IP session and prepares the
+  device. Other named clients start independently.
 - **Recovery.** DNS and pre-Open transport failures, temporary DHCP lease
   unavailability and local runtime failures trigger retries after 1, 2, 4, 8,
   16 and then 30 seconds. A successful start resets the delay. After a
@@ -163,6 +168,11 @@ assigned addresses, routes and DNS settings from the server. The examples use
 | `tun` | Optional device configuration on Linux or on FreeBSD with the Go client. Omit for proxy mode. |
 | `direct_device` | Explicit packet backend for TUN `DIRECT`; see the routing requirements below |
 | `egress_interface` | Linux physical interface for direct sockets; inferred before installing configured TUN routes when absent |
+
+For each Go client, use numeric loopback addresses and distinct fixed
+ports for listeners on the same address. Port zero requests an available
+port. The DNS listener binds the same port for UDP and TCP, so a resolver
+can retry a truncated UDP response over TCP.
 
 Device objects contain `name`, `mtu`, `addresses`, `routes`, `dns`, and
 `configure`. `configure: false` means the operator or embedding application
@@ -229,6 +239,11 @@ Rule-set members contain matchers only. A top-level `RULE-SET` rule supplies
 their action. Missing sets, cycles, invalid types and unknown outbounds fail
 validation. Inbound names are `socks`, `http`, `dns`, and `tun`.
 
+Go embedders can pass the original inbound peer as a `netip.AddrPort` to
+`DialContextFrom` or `DialUDPFrom` for `SRC-IP-CIDR` matching. Use the
+observed socket peer. The older `DialContext` and `DialUDP` methods supply
+no source address, so source rules cannot match those calls.
+
 `select` uses its configured `selected` member. `fallback` selects the first
 eligible member. `url-test` requires an explicit HTTP(S) probe URL; there is no
 implicit request to a third-party connectivity service. Probes use each node's
@@ -289,7 +304,7 @@ fallback. Reconnection can restore service for subsequent flows; it does not
 guarantee that established TCP connections survive an address/transport change.
 
 The default Go 1.26 and 1.27 client builds both support `h2-capsule` without
-extra build tags. On Go 1.27 the IP and UDP client checks the gateway's
+extra build tags. On both versions the IP and UDP client checks the gateway's
 Extended CONNECT setting before sending a Bearer token or a request on a
 dedicated HTTP/2 connection. TLS client certificates are exchanged in the
 preceding handshake. A missing reply after CONNECT never triggers a second attempt

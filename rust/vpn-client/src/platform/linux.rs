@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::{Config, Tun};
 use bytes::Bytes;
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
@@ -50,13 +51,46 @@ fn args(values: &[&str]) -> Vec<String> {
 
 async fn resolve_hosts(config: &mut Config) -> Result<BTreeSet<IpAddr>> {
     let mut addresses = BTreeSet::new();
-    for outbound in config.outbounds.values_mut() {
-        let first = tokio::net::lookup_host(&outbound.address)
-            .await?
-            .next()
-            .context("VPN endpoint resolved to no addresses")?;
-        outbound.address = first.to_string();
-        addresses.insert(first.ip());
+    // Keep failed names for Engine's physical-interface resolver. A bad
+    // standby must not prevent installing the healthy nodes' host routes.
+    let mut pending = Vec::new();
+    for (name, outbound) in &config.outbounds {
+        if let Ok(address) = outbound.address.parse::<SocketAddr>() {
+            addresses.insert(address.ip());
+        } else {
+            pending.push((name.clone(), outbound.address.clone()));
+        }
+    }
+    let primary = config.groups.get(&config.default_outbound);
+    pending.sort_by_key(|(name, _)| {
+        if name == &config.default_outbound {
+            return 0;
+        }
+        primary
+            .and_then(|group| {
+                if group.kind == "select" && !group.selected.is_empty() {
+                    (name == &group.selected).then_some(0)
+                } else {
+                    group.members.iter().position(|node| node == name)
+                }
+            })
+            .unwrap_or(usize::MAX)
+    });
+    let mut lookups = stream::iter(pending)
+        .map(|(name, address)| async move {
+            let first = tokio::net::lookup_host(address)
+                .await
+                .ok()
+                .and_then(|mut found| found.next());
+            (name, first)
+        })
+        .buffer_unordered(16);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while let Ok(Some((name, first))) = tokio::time::timeout_at(deadline, lookups.next()).await {
+        if let Some(first) = first {
+            config.outbounds.get_mut(&name).unwrap().address = first.to_string();
+            addresses.insert(first.ip());
+        }
     }
     // DIRECT binds its DNS sockets to the physical interface. A host route
     // here would also bypass the TUN for unrelated traffic to the resolver.
@@ -424,6 +458,39 @@ mod tests {
         assert_eq!(endpoint.port(), 443);
         assert!(resolver.ip().is_loopback());
         assert_eq!(resolver.port(), 53);
+    }
+
+    #[tokio::test]
+    async fn bad_standby_does_not_block_pinning_a_healthy_tun_endpoint() -> Result<()> {
+        use crate::engine::Engine;
+        for configure in [true, false] {
+            let mut config: Config = serde_json::from_value(serde_json::json!({
+                "outbounds": {
+                    "offline":{"address":"[invalid]:443","server_name":"standby.test","token":"test"},
+                    "edge":{"address":"127.0.0.1:443","server_name":"vpn.test","token":"test"}
+                },
+                "groups":{
+                    "auto":{"type":"fallback","members":["offline","direct","edge"]},
+                    "inner":{"type":"select","members":["offline","edge"]},
+                    "nested":{"type":"fallback","members":["inner","direct"]},
+                    "manual":{"type":"select","members":["offline","direct"],"selected":"direct"}
+                },
+                "default_outbound":"auto",
+                "direct_device":{"name":"direct0"},
+                "tun":{"name":"vpn0", "configure":configure}
+            }))?;
+            let guard = prepare(&mut config).await?;
+            assert!(guard.undo.is_empty());
+            let engine = Engine::new(config)?;
+            assert_eq!(engine.candidates("auto"), ["edge", "offline"]);
+            assert_eq!(engine.candidates("nested"), ["offline"]);
+            assert_eq!(engine.candidates("manual"), ["direct"]);
+            assert!(!engine.health.read().unwrap()["offline"].healthy);
+            // No physical egress was established for a loopback-only primary.
+            let err = engine.named("offline").await.err().expect("unsafe retry");
+            assert!(format!("{err:#}").contains("physical egress_interface"));
+        }
+        Ok(())
     }
 
     #[test]

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
 
@@ -90,5 +91,49 @@ func TestH3CancelPendingSetup(t *testing.T) {
 				t.Fatal("canceled setup changed health")
 			}
 		})
+	}
+}
+
+// Negotiating HTTP/3 does not guarantee that a bidirectional stream is
+// available. A timeout acquiring stream credit cannot have sent a request.
+func TestH3StreamCreditTimeoutIsBeforeOpen(t *testing.T) {
+	fixture := httptest.NewTLSServer(nil)
+	defer fixture.Close()
+	remote := testRemote(t, fixture)
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	remote.Address, remote.Protocols, remote.DialTimeoutMS = socket.LocalAddr().String(), []string{"h3"}, 500
+	accepted := make(chan struct{}, 1)
+	server := &http3.Server{
+		TLSConfig: fixture.TLS.Clone(), EnableDatagrams: true,
+		QUICConfig: &quic.Config{MaxIncomingStreams: -1},
+		ConnContext: func(ctx context.Context, _ *quic.Conn) context.Context {
+			accepted <- struct{}{}
+			return ctx
+		},
+		Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Error("received an HTTP/3 request without stream credit")
+		}),
+	}
+	go func() { _ = server.Serve(socket) }()
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	session, err := DialPacket(ctx, remote, "ip", "", 1280)
+	if session != nil {
+		session.Close()
+		t.Fatal("unexpected session")
+	}
+	select {
+	case <-accepted:
+	default:
+		t.Fatalf("no HTTP/3 handshake completed: %v", err)
+	}
+	var before *BeforeOpenError
+	if !errors.As(err, &before) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected retryable stream allocation timeout, got %v", err)
 	}
 }

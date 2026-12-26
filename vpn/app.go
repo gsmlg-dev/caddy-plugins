@@ -155,8 +155,7 @@ func (a *App) Cleanup() error {
 }
 
 type serverGeneration struct {
-	config   server.Config
-	tls      *tls.Config
+	snapshot server.Snapshot
 	sequence uint64
 }
 type serverRuntime struct {
@@ -202,13 +201,21 @@ func acquireServer(name string, cfg server.Config, tc *tls.Config) (*serverLease
 	return &serverLease{runtime: r, config: cfg, tls: tc}, nil
 }
 
-func (l *serverLease) activate() error {
+func (l *serverLease) activate() (err error) {
 	r := l.runtime
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	previous := r.engine.Snapshot()
 	if err := r.engine.Configure(l.config, l.tls); err != nil {
 		return err
 	}
+	// If listener/device setup fails, this lease never enters generations.
+	// Restore the last published policy before another lease can proceed.
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, r.engine.Restore(previous))
+		}
+	}()
 	var pc net.PacketConn
 	if l.config.Listen != "" && r.standalone == nil {
 		var err error
@@ -228,7 +235,7 @@ func (l *serverLease) activate() error {
 		go func() { _ = r.engine.ServeQUIC(pc, nil) }()
 	}
 	r.sequence++
-	r.generations[l] = serverGeneration{l.config, l.tls, r.sequence}
+	r.generations[l] = serverGeneration{snapshot: r.engine.Snapshot(), sequence: r.sequence}
 	r.engine.SetEnabled(true)
 	return nil
 }
@@ -238,7 +245,8 @@ func (l *serverLease) release() error {
 		defer releaseServer(r)
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if _, active := r.generations[l]; !active {
+		released, active := r.generations[l]
+		if !active {
 			return
 		}
 		delete(r.generations, l)
@@ -254,8 +262,8 @@ func (l *serverLease) release() error {
 			r.engine.Revoke()
 			// The UDP wrapper may outlive the last active VPN configuration.
 			l.err = r.engine.StopDevices()
-		} else {
-			l.err = r.engine.Configure(newest.config, newest.tls)
+		} else if released.sequence > newest.sequence {
+			l.err = r.engine.Restore(newest.snapshot)
 		}
 	})
 	return l.err

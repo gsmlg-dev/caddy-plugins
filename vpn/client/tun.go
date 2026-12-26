@@ -75,7 +75,10 @@ func (c *Client) recordTunnelDial(name string, err error) {
 var ErrTerminalOpen = errors.New("tunnel Open must not be retried")
 
 func (c *Client) dialTunnel(ctx context.Context, name string) (*tunSession, error) {
-	r := c.cfg.Outbounds[name]
+	r, err := c.pinnedRemote(name)
+	if err != nil {
+		return nil, &BeforeOpenError{Err: err}
+	}
 	events, err := c.hooks.Reserve(name, r.OnConnect, r.OnDisconnect)
 	if err != nil {
 		return nil, err
@@ -112,6 +115,8 @@ func (c *Client) readyTunnel(name string, s *tunSession) error {
 	}
 	var previous device.Config
 	if name == c.primary {
+		c.routeMu.Lock()
+		defer c.routeMu.Unlock()
 		previous = c.applied
 		if err := c.replacePrimary(name, s); err != nil {
 			return err

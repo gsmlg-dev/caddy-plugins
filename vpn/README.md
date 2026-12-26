@@ -443,7 +443,10 @@ withdraw a node, set `disabled` on its identity or remove its SAN grant.
 Use `disabled` for an IP identity when retaining its running device. After
 reload, new sessions must pass the current policy. A CA bundle replaced at
 the same path needs a forced reload (`caddy reload --force`) so both TLS
-endpoints read the new contents.
+endpoints read the new contents. If activation fails, the previous server
+generation restores its validated CA pool and policy from memory. It does
+not reread the replacement file during rollback. Sessions already revoked
+during activation must reconnect.
 
 To rotate a node certificate, replace its chain and key together on the
 client. The next dial reads the files. A previously issued certificate for

@@ -92,7 +92,11 @@ async fn execute(cli: Cli) -> Result<()> {
     let outbound = cli
         .outbound
         .unwrap_or_else(|| config.default_outbound.clone());
-    let engine = Engine::new(config)?;
+    let engine = if matches!(cli.command, Command::Run) {
+        Engine::new(config)?
+    } else {
+        Engine::for_probe(config)?
+    };
     match cli.command {
         Command::Validate => unreachable!(),
         Command::Run => run(engine).await,

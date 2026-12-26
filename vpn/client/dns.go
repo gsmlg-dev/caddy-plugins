@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
@@ -125,17 +126,35 @@ func (c *Client) observeDNSPacket(packet []byte) {
 	c.rememberDNS(query, answer)
 }
 
+// A resolver retries a truncated UDP reply over TCP at the same address.
+// When the kernel allocates a UDP port already in use by TCP, try a fresh pair.
+func listenDNS(addr string) (net.PacketConn, net.Listener, error) {
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	for attempt := 0; ; attempt++ {
+		udp, err := net.ListenPacket("udp", addr)
+		if err != nil {
+			return nil, nil, err
+		}
+		tcp, err := net.Listen("tcp", udp.LocalAddr().String())
+		if err == nil {
+			return udp, tcp, nil
+		}
+		_ = udp.Close()
+		if ap.Port() != 0 || attempt >= 7 || !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, nil, err
+		}
+	}
+}
+
 func (c *Client) startDNS() error {
-	udp, err := net.ListenPacket("udp", c.cfg.DNSListen)
+	udp, tcp, err := listenDNS(c.cfg.DNSListen)
 	if err != nil {
 		return err
 	}
-	c.resources = append(c.resources, udp)
-	tcp, err := net.Listen("tcp", c.cfg.DNSListen)
-	if err != nil {
-		return err
-	}
-	c.resources = append(c.resources, tcp)
+	c.resources = append(c.resources, udp, tcp)
 	limit := make(chan struct{}, 128)
 	go func() {
 		for {
@@ -297,8 +316,9 @@ func truncateDNS(wire []byte, answer dnsmessage.Message, limit int) ([]byte, err
 	// Truncate reserves space for EDNS and keeps records in section order.
 	var msg dns.Msg
 	if err := msg.Unpack(wire); err == nil {
+		// Compression alone may fit the entire answer. Truncate preserves
+		// the upstream TC bit and sets it when records have been omitted.
 		msg.Truncate(limit)
-		msg.Truncated = true
 		if packed, err := msg.Pack(); err == nil && len(packed) <= limit {
 			return packed, nil
 		}

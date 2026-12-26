@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gsmlg-dev/caddy-plugins/vpn/device"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestProxyModeDoesNotResolveUnusedVPNNodes(t *testing.T) {
@@ -101,5 +102,98 @@ func TestOperatorManagedTUNStillPinsVPNEndpoints(t *testing.T) {
 	}
 	if backends.Load() != 0 {
 		t.Fatal("TUN backend was created before endpoint pinning")
+	}
+}
+
+// An unavailable preferred endpoint must not leak its unresolved hostname to
+// either proxy transport or let DIRECT overtake the usable VPN backup.
+func TestTUNEndpointRecoversOnPhysicalDNS(t *testing.T) {
+	upstream, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	go func() {
+		var buf [4096]byte
+		for {
+			n, addr, err := upstream.ReadFrom(buf[:])
+			if err != nil {
+				return
+			}
+			var reply dnsmessage.Message
+			if reply.Unpack(buf[:n]) != nil || len(reply.Questions) != 1 {
+				return
+			}
+			reply.Response = true
+			reply.RecursionAvailable = true
+			question := reply.Questions[0]
+			if question.Type == dnsmessage.TypeA {
+				reply.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: question.Name, Class: dnsmessage.ClassINET, Type: dnsmessage.TypeA, TTL: 60},
+					Body:   &dnsmessage.AResource{A: [4]byte{192, 0, 2, 77}},
+				}}
+			}
+			wire, err := reply.Pack()
+			if err != nil {
+				return
+			}
+			_, _ = upstream.WriteTo(wire, addr)
+		}
+	}()
+	const hostname = "unavailable.test.:443"
+	c := &Client{
+		ctx: t.Context(),
+		cfg: Config{
+			TUN:         &device.Config{},
+			DNSUpstream: upstream.LocalAddr().String(),
+			Outbounds:   map[string]Remote{"preferred": {Address: hostname, ServerName: "vpn.test"}, "backup": {Address: "192.0.2.1:443"}},
+			Groups: map[string]Group{
+				"auto":     {Type: "fallback", Members: []string{"preferred", "direct", "backup"}},
+				"blocked":  {Type: "fallback", Members: []string{"preferred", "direct"}},
+				"selected": {Type: "select", Selected: "preferred"},
+			},
+		},
+		pins: map[string]endpointPin{"preferred": {err: errors.New("unavailable")}, "backup": {address: "192.0.2.1:443"}},
+	}
+	if name, err := c.choose("auto"); err != nil || name != "backup" {
+		t.Fatalf("expected VPN backup, got %q, %v", name, err)
+	}
+	for _, name := range []string{"blocked", "selected", "preferred"} {
+		if got, err := c.choose(name); err == nil || got == "direct" {
+			t.Fatalf("unexpected unpinned selection %q = %q,%v", name, got, err)
+		}
+	}
+	if r, err := c.pinnedRemote("preferred"); err == nil || r.Address != "" {
+		t.Fatalf("unavailable remote returned %q %v", r.Address, err)
+	}
+	c.tunForwarder = newTUNForwarder(c)
+	defer c.stopTUN()
+	done := make(chan struct{})
+	c.tunForwarder.launch(func() {
+		c.retryEndpoints([]string{"preferred"})
+		close(done)
+	})
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("preferred endpoint did not recover")
+	}
+	if name, err := c.choose("auto"); err != nil || name != "preferred" {
+		t.Fatalf("preferred VPN did not rejoin: %q %v", name, err)
+	}
+	r, err := c.pinnedRemote("preferred")
+	if err != nil || r.Address != "192.0.2.77:443" || r.ServerName != "vpn.test" || c.cfg.Outbounds["preferred"].Address != hostname {
+		t.Fatalf("incorrect pin %q, SNI %q, error %v", r.Address, r.ServerName, err)
+	}
+}
+
+func TestTUNRetryAvoidsResolverRecursion(t *testing.T) {
+	c := &Client{cfg: Config{DNSListen: "127.0.0.1:53"}, applied: device.Config{Configure: true, Routes: []string{"10.70.0.0/16"}}}
+	for _, addr := range []string{"127.0.0.1:53", "10.70.0.1:53"} {
+		conn, err := c.endpointResolver().Dial(t.Context(), "udp", addr)
+		if err == nil {
+			conn.Close()
+			t.Fatalf("unsafe nameserver selected: %s", addr)
+		}
 	}
 }

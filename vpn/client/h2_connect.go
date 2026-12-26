@@ -1,5 +1,3 @@
-//go:build go1.27 && !http2legacy
-
 package client
 
 import (
@@ -14,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/gsmlg-dev/caddy-plugins/vpn/protocol"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
@@ -33,7 +32,8 @@ type packetH2 struct {
 	conn       net.Conn
 	maxHeaders uint32
 	fr         *http2.Framer
-	writeMu    sync.Mutex // serialize DATA with control frames, never held while waiting for credit
+	writeMu    sync.Mutex    // serialize DATA with control frames, never held while waiting for credit
+	upload     chan struct{} // serialize whole capsules, including mDNS, across frame boundaries
 
 	mu      sync.Mutex
 	changed *sync.Cond
@@ -49,6 +49,7 @@ type packetH2 struct {
 func newPacketH2(ctx context.Context, conn net.Conn) (h2Client, error) {
 	c := &packetH2{
 		conn: conn, maxHeaders: h2HeaderLimit, fr: http2.NewFramer(conn, conn),
+		upload:     make(chan struct{}, 1),
 		connWindow: h2Window, streamWindow: h2Window, initialWindow: h2Window,
 	}
 	c.changed = sync.NewCond(&c.mu)
@@ -338,12 +339,63 @@ func (c *packetH2) Read(p []byte) (int, error) {
 	return n, c.grant(credit)
 }
 
+// A capsule can span multiple writes and DATA frames. Until the first
+// frame starts, cancellation can discard just this capsule. From then on
+// the stream might contain an incomplete prefix and must be retired.
+type h2Upload struct {
+	conn    *packetH2
+	ctx     context.Context
+	started bool // guarded by conn.mu
+}
+
+func (c *packetH2) writeCapsule(ctx context.Context, kind uint64, payload []byte) error {
+	select {
+	case c.upload <- struct{}{}:
+		defer func() { <-c.upload }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	w := &h2Upload{conn: c, ctx: ctx}
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		c.mu.Lock()
+		started := w.started
+		c.changed.Broadcast()
+		c.mu.Unlock()
+		if started {
+			// Also interrupt a blocked socket write.
+			_ = c.finish(ctx.Err())
+		}
+	})
+	err := protocol.WriteCapsule(w, kind, payload)
+	if !stop() {
+		<-done
+		return ctx.Err()
+	}
+	if err != nil {
+		_ = c.finish(err)
+	}
+	return err
+}
+
 func (c *packetH2) Write(p []byte) (int, error) {
+	// Initial configuration is serialized before the session is published.
+	return (&h2Upload{conn: c, ctx: context.Background()}).Write(p)
+}
+
+func (w *h2Upload) Write(p []byte) (int, error) {
+	c := w.conn
 	written := 0
 	for len(p) > 0 {
 		c.mu.Lock()
-		for (c.connWindow <= 0 || c.streamWindow <= 0) && c.err == nil {
+		for (c.connWindow <= 0 || c.streamWindow <= 0) && c.err == nil && w.ctx.Err() == nil {
 			c.changed.Wait()
+		}
+		if err := w.ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return written, err
 		}
 		if c.err != nil {
 			err := c.err
@@ -351,6 +403,7 @@ func (c *packetH2) Write(p []byte) (int, error) {
 			return written, err
 		}
 		n := min(int64(len(p)), h2FrameSize, c.connWindow, c.streamWindow)
+		w.started = true
 		c.connWindow -= n
 		c.streamWindow -= n
 		c.mu.Unlock()

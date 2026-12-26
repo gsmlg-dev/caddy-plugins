@@ -69,7 +69,11 @@ func effectiveTUN(cfg device.Config, info protocol.Reply, outer string) (device.
 // Platforms without endpoint host routes must keep all pinned VPN peers
 // outside the connected and explicit routes, including after a reconnect.
 func (c *Client) checkTUNRoutes(cfg device.Config) error {
-	if !cfg.Configure || len(c.splitPeers) == 0 {
+	return checkSplitRoutes(cfg, c.splitPeers)
+}
+
+func checkSplitRoutes(cfg device.Config, peers []netip.Addr) error {
+	if !cfg.Configure || len(peers) == 0 {
 		return nil
 	}
 	for _, prefixes := range [][]string{cfg.Addresses, cfg.Routes} {
@@ -78,7 +82,7 @@ func (c *Client) checkTUNRoutes(cfg device.Config) error {
 			if err != nil {
 				return err
 			}
-			for _, endpoint := range c.splitPeers {
+			for _, endpoint := range peers {
 				if p.Contains(endpoint.WithZone("")) {
 					return fmt.Errorf("TUN prefix %s would capture VPN endpoint %s", raw, endpoint)
 				}
@@ -89,7 +93,11 @@ func (c *Client) checkTUNRoutes(cfg device.Config) error {
 }
 
 func (c *Client) primaryTUN(name string, info protocol.Reply) (device.Config, error) {
-	cfg, err := effectiveTUN(*c.cfg.TUN, info, c.cfg.Outbounds[name].Address)
+	remote, err := c.pinnedRemote(name)
+	if err != nil {
+		return device.Config{}, err
+	}
+	cfg, err := effectiveTUN(*c.cfg.TUN, info, remote.Address)
 	if err != nil {
 		return cfg, err
 	}

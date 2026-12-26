@@ -132,3 +132,53 @@ func TestLocalProxySourceRules(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicDialPeerRouting(t *testing.T) {
+	c, err := New(Config{DefaultOutbound: "reject", Rules: []rules.Rule{
+		{Type: "SRC-IP-CIDR", Value: "192.0.2.0/24", Outbound: "direct"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	peer := netip.MustParseAddrPort("[::ffff:192.0.2.1]:5353")
+	ctx := t.Context()
+	target := ln.Addr().String()
+	tcp, err := c.DialContextFrom(ctx, "tcp", target, "embedded", peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcp.Close()
+	udp, err := c.DialUDPFrom(ctx, target, "embedded", peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	udp.Close()
+	if tcp, err := c.DialContext(ctx, "tcp", target, "embedded"); err == nil {
+		tcp.Close()
+		t.Fatal("missing TCP peer matched source CIDR")
+	}
+	if udp, err := c.DialUDP(ctx, target, "embedded"); err == nil {
+		udp.Close()
+		t.Fatal("missing UDP peer matched source CIDR")
+	}
+}
+
+func TestValidateLocalListenerPorts(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:65536", "127.0.0.1:", "127.0.0.1:-1", "[::ffff:127.0.0.1]:10001"} {
+		if c, err := New(Config{DefaultOutbound: "direct", HTTPListen: addr, SOCKSListen: "127.0.0.1:10001"}); err == nil {
+			c.Close()
+			t.Errorf("accepted invalid/conflicting %q", addr)
+		}
+	}
+	c, err := New(Config{DefaultOutbound: "direct", HTTPListen: "127.0.0.1:0", SOCKSListen: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+}

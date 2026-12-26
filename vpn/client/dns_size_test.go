@@ -21,7 +21,6 @@ func localDNSQuery(t *testing.T, c *Client, network string, query dnsmessage.Mes
 	}
 	addr := c.resources[0].(net.PacketConn).LocalAddr()
 	if network == "tcp" {
-		addr = c.resources[1].(net.Listener).Addr()
 		raw = append(binary.BigEndian.AppendUint16(nil, uint16(len(raw))), raw...)
 	}
 	conn, err := net.Dial(network, addr.String())

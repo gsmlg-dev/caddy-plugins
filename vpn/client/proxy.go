@@ -29,8 +29,8 @@ const (
 )
 
 type proxyDialer interface {
-	dialContextFrom(context.Context, string, string, string, netip.AddrPort) (net.Conn, error)
-	dialUDPFrom(context.Context, string, string, netip.AddrPort) (PacketSession, error)
+	DialContextFrom(context.Context, string, string, string, netip.AddrPort) (net.Conn, error)
+	DialUDPFrom(context.Context, string, string, netip.AddrPort) (PacketSession, error)
 }
 
 func (c *Client) serveSOCKS(ctx context.Context, listener net.Listener) error {
@@ -126,7 +126,7 @@ func handleSOCKS(ctx context.Context, conn net.Conn, dialer proxyDialer) {
 		if err != nil {
 			return
 		}
-		upstream, err := dialer.dialContextFrom(ctx, "tcp", target, "socks", peer)
+		upstream, err := dialer.DialContextFrom(ctx, "tcp", target, "socks", peer)
 		if err != nil {
 			_ = writeSOCKSReply(conn, 5, "0.0.0.0:0")
 			return
@@ -332,7 +332,7 @@ func handleSOCKSUDP(ctx context.Context, control net.Conn, reader io.Reader, req
 	startFlow := func(flow *socksUDPFlow, peer netip.AddrPort) {
 		workers.Go(func() {
 			defer closeFlow(flow)
-			session, err := dialer.dialUDPFrom(flow.ctx, flow.target, "socks", peer)
+			session, err := dialer.DialUDPFrom(flow.ctx, flow.target, "socks", peer)
 			if err != nil {
 				return
 			}
@@ -476,7 +476,7 @@ func handleHTTPConnect(parent context.Context, writer http.ResponseWriter, reque
 	// Bind its lifetime to the proxy and explicit relay teardown instead.
 	flow, cancel := context.WithCancel(parent)
 	defer cancel()
-	upstream, err := dialer.dialContextFrom(flow, "tcp", request.Host, "http", peer)
+	upstream, err := dialer.DialContextFrom(flow, "tcp", request.Host, "http", peer)
 	if err != nil {
 		http.Error(writer, "connection rejected or unavailable", http.StatusBadGateway)
 		return
@@ -505,7 +505,7 @@ func handleHTTPForward(writer http.ResponseWriter, request *http.Request, dialer
 	transport := &http.Transport{
 		Proxy: nil,
 		DialContext: func(_ context.Context, network, target string) (net.Conn, error) {
-			return dialer.dialContextFrom(request.Context(), network, target, "http", peer)
+			return dialer.DialContextFrom(request.Context(), network, target, "http", peer)
 		},
 		// Each new HTTP request evaluates the current routing policy. Existing
 		// CONNECT streams, like other flows, remain pinned to their selected exit.

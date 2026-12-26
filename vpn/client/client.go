@@ -74,6 +74,8 @@ type Client struct {
 	closed         bool
 	resources      []io.Closer
 	undoRoutes     func()
+	routeMu        sync.Mutex             // serialize late endpoint pins with primary reconfiguration
+	pins           map[string]endpointPin // protected by mu, nil outside TUN mode
 	splitPeers     []netip.Addr
 	health         map[string]health
 	domains        map[netip.Addr]domainEntry
@@ -195,12 +197,25 @@ func New(input Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	used := make(map[netip.AddrPort]bool)
 	for _, addr := range []string{cfg.SOCKSListen, cfg.HTTPListen, cfg.DNSListen} {
-		if addr != "" {
-			if err = validateLoopback(addr); err != nil {
-				return nil, err
-			}
+		if addr == "" {
+			continue
 		}
+		ap, err := netip.ParseAddrPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid local listener %q: %w", addr, err)
+		}
+		if !ap.Addr().IsLoopback() {
+			return nil, errors.New("unauthenticated local listeners must bind a numeric loopback address")
+		}
+		// All three services bind TCP. Port zero requests an independent
+		// ephemeral port and can be used by multiple services.
+		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+		if ap.Port() != 0 && used[ap] {
+			return nil, fmt.Errorf("duplicate local TCP listener %s", ap)
+		}
+		used[ap] = true
 	}
 	if cfg.DNSListen != "" {
 		if _, _, err = protocol.ParseTarget(cfg.DNSUpstream); err != nil {
@@ -240,17 +255,6 @@ func New(input Config) (*Client, error) {
 	return &Client{hooks: hooks.New(), cfg: cfg, engine: engine, BackendFactory: device.Open, health: map[string]health{}, domains: map[netip.Addr]domainEntry{}, sessions: map[string]PacketSession{}, flows: map[flowKey]*flowBinding{}, reverse: map[reverseKey]*flowBinding{}}, nil
 }
 func special(s string) bool { return strings.EqualFold(s, "direct") || strings.EqualFold(s, "reject") }
-func validateLoopback(addr string) error {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return err
-	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil || !ip.IsLoopback() {
-		return errors.New("unauthenticated local listeners must bind a numeric loopback address")
-	}
-	return nil
-}
 
 func (c *Client) Start(parent context.Context) error {
 	c.lifecycle.Lock()
@@ -271,24 +275,15 @@ func (c *Client) Start(parent context.Context) error {
 		}
 	}()
 	if c.cfg.TUN != nil {
-		// Pin VPN endpoint addresses before changing local routes or DNS.
-		var endpoints []netip.Addr
-		for name, r := range c.cfg.Outbounds {
-			host, port, _ := net.SplitHostPort(r.Address)
-			ips, err := net.DefaultResolver.LookupNetIP(c.ctx, "ip", host)
-			if err != nil || len(ips) == 0 {
-				return fmt.Errorf("resolve VPN endpoint %s: %w", name, err)
-			}
-			ip := ips[0].Unmap()
-			endpoints = append(endpoints, ip)
-			r.Address = net.JoinHostPort(ip.String(), port)
-			c.cfg.Outbounds[name] = r
-		}
-		if err := c.prepareRoutes(endpoints); err != nil {
+		pending, err := c.prepareEndpoints()
+		if err != nil {
 			return err
 		}
 		if err := c.startTUN(); err != nil {
 			return err
+		}
+		if len(pending) != 0 {
+			c.tunForwarder.launch(func() { c.retryEndpoints(pending) })
 		}
 	}
 	for _, local := range []struct {
@@ -385,25 +380,34 @@ func (c *Client) choose(name string) (string, error) {
 	if strings.EqualFold(name, "reject") {
 		return "reject", nil
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	g, ok := c.cfg.Groups[name]
 	if !ok {
 		if _, ok = c.cfg.Outbounds[name]; !ok {
 			return "", errors.New("unknown outbound")
 		}
-		return name, nil
+		return name, c.pins[name].err
 	}
 	if g.Type == "select" {
 		if special(g.Selected) {
 			return strings.ToLower(g.Selected), nil
 		}
-		return g.Selected, nil
+		return g.Selected, c.pins[g.Selected].err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	selected := ""
+	var unresolved error
 	var fastest time.Duration
 	healthySelected := false
 	for _, m := range g.Members {
+		if err := c.pins[m].err; err != nil {
+			unresolved = err
+			continue
+		}
+		// Missing endpoint DNS must not silently redirect a VPN flow to DIRECT.
+		if unresolved != nil && special(m) {
+			continue
+		}
 		h := c.health[m]
 		if h.checked && !h.healthy && time.Since(h.checkedAt) < 30*time.Second {
 			continue
@@ -426,6 +430,9 @@ func (c *Client) choose(name string) (string, error) {
 		}
 	}
 	if selected == "" {
+		if unresolved != nil {
+			return "", unresolved
+		}
 		return "", errors.New("no healthy group member")
 	}
 	if special(selected) {
@@ -448,9 +455,12 @@ func (c *Client) metadata(network, target, inbound string, peer netip.AddrPort) 
 	return m, nil
 }
 func (c *Client) DialContext(ctx context.Context, network, target, inbound string) (net.Conn, error) {
-	return c.dialContextFrom(ctx, network, target, inbound, netip.AddrPort{})
+	return c.DialContextFrom(ctx, network, target, inbound, netip.AddrPort{})
 }
-func (c *Client) dialContextFrom(ctx context.Context, network, target, inbound string, peer netip.AddrPort) (net.Conn, error) {
+
+// DialContextFrom routes a TCP connection using the original inbound peer.
+// Callers should supply the actual socket peer. An empty peer omits source metadata.
+func (c *Client) DialContextFrom(ctx context.Context, network, target, inbound string, peer netip.AddrPort) (net.Conn, error) {
 	if network != "tcp" && network != "tcp4" && network != "tcp6" {
 		return nil, errors.New("DialContext supports TCP only")
 	}
@@ -479,12 +489,19 @@ func (c *Client) openTCPOutbound(ctx context.Context, name, target string) (net.
 	if strings.EqualFold(name, "direct") {
 		return c.directDialer().DialContext(ctx, "tcp", target)
 	}
-	return DialTCP(ctx, c.cfg.Outbounds[name], target)
+	remote, err := c.pinnedRemote(name)
+	if err != nil {
+		return nil, err
+	}
+	return DialTCP(ctx, remote, target)
 }
 func (c *Client) DialUDP(ctx context.Context, target, inbound string) (PacketSession, error) {
-	return c.dialUDPFrom(ctx, target, inbound, netip.AddrPort{})
+	return c.DialUDPFrom(ctx, target, inbound, netip.AddrPort{})
 }
-func (c *Client) dialUDPFrom(ctx context.Context, target, inbound string, peer netip.AddrPort) (PacketSession, error) {
+
+// DialUDPFrom routes a UDP association using the original inbound peer.
+// An empty peer has the same behavior as DialUDP.
+func (c *Client) DialUDPFrom(ctx context.Context, target, inbound string, peer netip.AddrPort) (PacketSession, error) {
 	m, err := c.metadata("udp", target, inbound, peer)
 	if err != nil {
 		return nil, err
@@ -506,8 +523,14 @@ func (c *Client) dialUDPOutbound(ctx context.Context, name, target string) (Pack
 		}
 		return &directUDP{Conn: conn}, nil
 	}
-	s, err := DialPacket(ctx, c.cfg.Outbounds[name], "udp", target, 1280)
-	c.recordHealth(name, err, 0)
+	remote, err := c.pinnedRemote(name)
+	if err != nil {
+		return nil, err
+	}
+	s, err := DialPacket(ctx, remote, "udp", target, 1280)
+	if ctx.Err() == nil {
+		c.recordHealth(name, err, 0)
+	}
 	return s, err
 }
 func (c *Client) recordHealth(name string, err error, latency time.Duration) {
@@ -547,6 +570,9 @@ func (c *Client) probeGroup(ctx context.Context, _ string, g Group) {
 }
 
 func (c *Client) probeMember(parent context.Context, name, rawURL string) {
+	if _, err := c.pinnedRemote(name); err != nil {
+		return
+	}
 	start := time.Now()
 	setup := c.cfg.Outbounds[name].setupTimeout()
 	ctx, cancel := context.WithTimeout(parent, setup+probeResponseTimeout)

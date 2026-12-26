@@ -117,6 +117,12 @@ func pinEndpointRoutes(ctx context.Context, endpoints []netip.Addr, iface string
 			return nil, "", err
 		}
 		if len(existing) > 0 {
+			for _, current := range existing {
+				if current.Dev != route.Dev {
+					cleanup()
+					return nil, "", fmt.Errorf("existing VPN endpoint route for %s does not use %s", ip, route.Dev)
+				}
+			}
 			continue
 		}
 		add := []string{family, "route", "add", prefix}
@@ -133,4 +139,27 @@ func pinEndpointRoutes(ctx context.Context, endpoints []netip.Addr, iface string
 		undo = append(undo, del)
 	}
 	return cleanup, iface, nil
+}
+
+func (c *Client) protectEndpoint(ctx context.Context, ip netip.Addr) error {
+	if !c.cfg.TUN.Configure {
+		return c.checkEndpointRoute(ip)
+	}
+	// The TUN may now own the default route. Always constrain route lookup
+	// to the physical interface selected during startup.
+	if c.cfg.EgressInterface == "" {
+		return errors.New("physical egress unavailable")
+	}
+	undo, _, err := pinEndpointRoutes(ctx, []netip.Addr{ip}, c.cfg.EgressInterface)
+	if err != nil {
+		return err
+	}
+	previous := c.undoRoutes
+	c.undoRoutes = func() {
+		undo()
+		if previous != nil {
+			previous()
+		}
+	}
+	return nil
 }

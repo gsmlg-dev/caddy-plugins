@@ -43,6 +43,20 @@ impl Dialer {
         }
     }
 
+    // A recovered endpoint has no pre-installed host route. Bind each new
+    // outer socket before first use, preserving the embedding application's
+    // existing protection hook. No route through the TUN can be selected.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn on_interface(&self, interface: String) -> Self {
+        let parent = self.clone();
+        Self::new(move |socket, target| {
+            if !target.ip().is_loopback() {
+                crate::platform::bind_interface(&socket, &interface).map_err(io::Error::other)?;
+            }
+            parent.protect(socket, target).map_err(io::Error::other)
+        })
+    }
+
     pub(crate) fn protect(&self, socket: Socket<'_>, target: SocketAddr) -> Result<()> {
         if let Some(hook) = &self.hook {
             hook(socket, target).map_err(|_| ProtectionFailed)?;

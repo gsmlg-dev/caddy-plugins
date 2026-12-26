@@ -85,6 +85,13 @@ func New(c Config, tlsConfig *tls.Config) (*Engine, error) {
 }
 
 func (e *Engine) SetEnabled(enabled bool) { e.enabled.Store(enabled) }
+
+// Snapshot retains the compiled policy, trust roots and TLS selector together.
+// Its contents are immutable and can be restored even after a CA file changes.
+type Snapshot struct{ config *configuration }
+
+func (e *Engine) Snapshot() Snapshot { return Snapshot{config: e.config.Load()} }
+
 func (e *Engine) Configure(c Config, tc *tls.Config) error {
 	cc, err := compile(c)
 	if err != nil {
@@ -93,6 +100,18 @@ func (e *Engine) Configure(c Config, tc *tls.Config) error {
 	if tc == nil {
 		return errors.New("TLS configuration required")
 	}
+	cc.tls = tc.Clone()
+	return e.Restore(Snapshot{config: cc})
+}
+
+// Restore publishes a validated generation without reopening external files.
+func (e *Engine) Restore(snapshot Snapshot) error {
+	if snapshot.config == nil {
+		return errors.New("missing VPN configuration snapshot")
+	}
+	// Reusing grants must never mutate an already published snapshot.
+	next := *snapshot.config
+	cc := &next
 	e.deviceMu.Lock()
 	if e.devices != nil && !reflect.DeepEqual(ipDeviceConfigs(e.config.Load()), ipDeviceConfigs(cc)) {
 		e.deviceMu.Unlock()
@@ -108,7 +127,6 @@ func (e *Engine) Configure(c Config, tc *tls.Config) error {
 		// Preserve grants for Opens in progress across unrelated reloads.
 		cc.identities, cc.byClientDNSName = previous.identities, previous.byClientDNSName
 	}
-	cc.tls = tc.Clone()
 	e.config.Store(cc)
 	e.deviceMu.Unlock()
 	if !unchanged {

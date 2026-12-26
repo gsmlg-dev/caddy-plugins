@@ -43,8 +43,11 @@ type tunForwarder struct {
 type tunOutboundWorker struct {
 	forwarder *tunForwarder
 	name      string
-	queue     chan queuedTUNPacket
-	connect   chan chan tunConnectionResult
+	wake      chan struct{}
+	// These fields are protected by forwarder.mu, including during dial.
+	queue      [maxTUNOutboundPackets]queuedTUNPacket
+	head, size int
+	connect    chan chan tunConnectionResult
 
 	// A pending maintenance request must observe a terminal result from
 	// packet-driven setup. Only new traffic may initiate a fresh attempt.
@@ -68,7 +71,7 @@ func newTUNForwarder(c *Client) *tunForwarder {
 func (f *tunForwarder) worker(name string) *tunOutboundWorker {
 	w := f.workers[name]
 	if w == nil && len(f.workers) < maxTUNForwarders {
-		w = &tunOutboundWorker{forwarder: f, name: name, queue: make(chan queuedTUNPacket, maxTUNOutboundPackets), connect: make(chan chan tunConnectionResult, 1)}
+		w = &tunOutboundWorker{forwarder: f, name: name, wake: make(chan struct{}, 1), connect: make(chan chan tunConnectionResult, 1)}
 		f.workers[name] = w
 		f.wg.Add(1)
 		go w.run()
@@ -108,29 +111,65 @@ func (f *tunForwarder) ensure(name string) (PacketSession, error) {
 func (f *tunForwarder) enqueue(packet []byte, binding *flowBinding) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.stopped || f.ctx.Err() != nil || f.pending >= maxTUNQueuedPackets {
+	if f.stopped || f.ctx.Err() != nil {
 		return false
+	}
+	now := time.Now()
+	if f.pending >= maxTUNQueuedPackets {
+		// A blocked exit must not keep expired slots in the global budget.
+		for _, other := range f.workers {
+			other.expireLocked(now, binding)
+		}
+		if f.pending >= maxTUNQueuedPackets {
+			return false
+		}
 	}
 	w := f.worker(binding.outbound)
 	if w == nil {
 		return false
 	}
-	if len(w.queue) == cap(w.queue) {
+	w.expireLocked(now, binding)
+	if w.size == len(w.queue) {
 		return false
 	}
-	// Enqueue is the only sender and holds mu, so a receiver can only make
-	// additional space after this check. Avoid allocating discarded packets.
-	w.queue <- queuedTUNPacket{packet: append([]byte(nil), packet...), binding: binding, expires: time.Now().Add(tunPacketQueueLifetime)}
+	w.queue[(w.head+w.size)%len(w.queue)] = queuedTUNPacket{
+		packet: append([]byte(nil), packet...), binding: binding, expires: now.Add(tunPacketQueueLifetime),
+	}
+	w.size++
 	f.pending++
 	binding.queued++
+	w.signalLocked()
 	return true
 }
 
-func (f *tunForwarder) releaseQueued(binding *flowBinding) {
-	f.mu.Lock()
-	f.pending--
-	binding.queued--
-	f.mu.Unlock()
+// The notification is only a hint. The worker always checks the ring under
+// the lock so expiry and draining cannot race with a channel receive.
+func (w *tunOutboundWorker) signalLocked() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (w *tunOutboundWorker) popLocked() queuedTUNPacket {
+	p := w.queue[w.head]
+	w.queue[w.head] = queuedTUNPacket{}
+	w.head = (w.head + 1) % len(w.queue)
+	w.size--
+	w.forwarder.pending--
+	p.binding.queued--
+	return p
+}
+
+func (w *tunOutboundWorker) expireLocked(now time.Time, incoming *flowBinding) {
+	// All packets have the same lifetime and are appended in timestamp order.
+	for w.size > 0 && !now.Before(w.queue[w.head].expires) {
+		packet := w.popLocked()
+		w.forwarder.client.dropped.Add(1)
+		if packet.binding != incoming {
+			w.removeUnusedLocked(packet.binding)
+		}
+	}
 }
 
 func (f *tunForwarder) launch(run func()) bool {
@@ -154,27 +193,29 @@ func (w *tunOutboundWorker) discard(packet queuedTUNPacket, removeBinding bool) 
 		// A newer retransmission can still be within its own queue lifetime.
 		w.forwarder.mu.Lock()
 		defer w.forwarder.mu.Unlock()
-		if packet.binding.queued != 0 {
-			return
-		}
-		c.tunMu.Lock()
-		if c.flows[packet.binding.key] == packet.binding && packet.binding.session == nil {
-			c.removeFlow(packet.binding)
-		}
-		c.tunMu.Unlock()
+		w.removeUnusedLocked(packet.binding)
 	}
 }
 
+func (w *tunOutboundWorker) removeUnusedLocked(b *flowBinding) {
+	if b.queued != 0 {
+		return
+	}
+	c := w.forwarder.client
+	c.tunMu.Lock()
+	if c.flows[b.key] == b && b.session == nil {
+		c.removeFlow(b)
+	}
+	c.tunMu.Unlock()
+}
+
 func (w *tunOutboundWorker) drain() {
-	// Snapshot the queue so continuing traffic cannot prolong a failed
-	// attempt's cleanup indefinitely.
 	w.forwarder.mu.Lock()
-	count := len(w.queue)
-	w.forwarder.mu.Unlock()
-	for range count {
-		packet := <-w.queue
-		w.forwarder.releaseQueued(packet.binding)
-		w.discard(packet, true)
+	defer w.forwarder.mu.Unlock()
+	for w.size > 0 {
+		packet := w.popLocked()
+		w.forwarder.client.dropped.Add(1)
+		w.removeUnusedLocked(packet.binding)
 	}
 }
 
@@ -192,7 +233,7 @@ func (w *tunOutboundWorker) run() {
 			// Retiring an idle worker allows configurations with many endpoints
 			// to reuse the bounded worker budget without closing active sessions.
 			f.mu.Lock()
-			if len(w.queue) == 0 && len(w.connect) == 0 {
+			if w.size == 0 && len(w.connect) == 0 {
 				delete(f.workers, w.name)
 				f.mu.Unlock()
 				return
@@ -219,8 +260,17 @@ func (w *tunOutboundWorker) run() {
 			}
 			response <- tunConnectionResult{session: s, err: err}
 			idle.Reset(time.Minute)
-		case packet := <-w.queue:
-			f.releaseQueued(packet.binding)
+		case <-w.wake:
+			f.mu.Lock()
+			if w.size == 0 {
+				f.mu.Unlock()
+				continue
+			}
+			packet := w.popLocked()
+			if w.size != 0 {
+				w.signalLocked()
+			}
+			f.mu.Unlock()
 			if f.ctx.Err() != nil || !time.Now().Before(packet.expires) {
 				w.discard(packet, true)
 				continue

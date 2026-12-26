@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, split_host_port},
+    config::{Config, Outbound, split_host_port},
     dialer::Dialer,
     transport::{self, PacketTunnel, Remote, Stream, TcpTransport},
 };
@@ -32,6 +32,71 @@ pub(crate) struct PolicyRejected;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tun_recovers_a_deferred_name_with_the_pinned_physical_resolver() -> Result<()> {
+        use hickory_proto::{
+            op::{Message, MessageType},
+            rr::{RData, Record, RecordType, rdata::A},
+        };
+        let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "outbounds":{
+                "first":{"address":"first.test:443","server_name":"gateway.test","token":"test"},
+                "backup":{"address":"192.0.2.10:443","server_name":"backup.test","token":"test"}
+            },
+            "groups":{"auto":{"type":"fallback","members":["first","backup"]}},
+            "default_outbound":"auto", "tun":{"name":"vpn0"},
+            "egress_interface":"lo", "dns_upstream":dns.local_addr()?.to_string()
+        }))?;
+        assert_eq!(
+            Engine::for_probe(cfg.clone())?.candidates("auto")[0],
+            "first"
+        );
+        let mut blocked = cfg.clone();
+        blocked.dns_listen.clone_from(&cfg.dns_upstream);
+        assert!(
+            Engine::new(blocked)?
+                .pin_deferred("first")
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("own endpoints")
+        );
+        let engine = Engine::new(cfg)?;
+        assert_eq!(engine.candidates("auto")[0], "backup");
+        let mut jobs = engine.start_health_checks();
+        let recover = async {
+            let mut data = [0u8; 512];
+            for kind in [RecordType::A, RecordType::AAAA] {
+                let (n, peer) = dns.recv_from(&mut data).await?;
+                let mut answer = Message::from_vec(&data[..n])?;
+                let q = answer.queries()[0].clone();
+                assert_eq!(q.query_type(), kind);
+                assert_eq!(q.name().to_utf8(), "first.test.");
+                answer.set_message_type(MessageType::Response);
+                if kind == RecordType::A {
+                    answer.add_answer(Record::from_rdata(
+                        q.name().clone(),
+                        30,
+                        RData::A(A("192.0.2.7".parse()?)),
+                    ));
+                }
+                dns.send_to(&answer.to_vec()?, peer).await?;
+            }
+            jobs.pop().unwrap().await?;
+            let recovered = engine.pin_deferred("first").await?;
+            assert_eq!(recovered.address, "192.0.2.7:443");
+            assert_eq!(recovered.server_name, "gateway.test");
+            assert_eq!(engine.candidates("auto")[0], "first");
+            assert_eq!(engine.outbound("first").unwrap().address, recovered.address);
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(4), recover).await??;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn terminal_errors_do_not_promote_direct_on_the_next_attempt() {
         let engine = Engine::new(serde_json::from_value(serde_json::json!({
@@ -236,6 +301,9 @@ pub struct Engine {
     pub policy: Policy,
     dialer: Dialer,
     remotes: BTreeMap<String, Connections>,
+    // Only Linux TUN endpoints which could not be pinned at startup.
+    // Both proxy and IP transports share the recovered numeric address.
+    deferred: BTreeMap<String, OnceCell<Outbound>>,
     proxy_dns: OnceCell<String>,
     pub health: RwLock<BTreeMap<String, Health>>,
     pub dns_cache: RwLock<BTreeMap<IpAddr, DnsEntry>>,
@@ -250,6 +318,13 @@ impl Engine {
         Self::with_dialer(config, Dialer::default())
     }
     pub fn with_dialer(config: Config, dialer: Dialer) -> Result<Arc<Self>> {
+        Self::build(config, dialer, true)
+    }
+    /// CLI probes never install TUN routes and use the system resolver.
+    pub fn for_probe(config: Config) -> Result<Arc<Self>> {
+        Self::build(config, Dialer::default(), false)
+    }
+    fn build(config: Config, dialer: Dialer, pin_tun: bool) -> Result<Arc<Self>> {
         config.validate()?;
         let policy = config.policy()?;
         let remotes = config
@@ -257,14 +332,32 @@ impl Engine {
             .keys()
             .map(|n| (n.clone(), Connections::default()))
             .collect();
+        let mut deferred = BTreeMap::new();
+        let mut health = BTreeMap::new();
+        if cfg!(target_os = "linux") && pin_tun && config.tun.is_some() {
+            for (name, cfg) in &config.outbounds {
+                if cfg.address.parse::<SocketAddr>().is_err() {
+                    deferred.insert(name.clone(), OnceCell::new());
+                    health.insert(
+                        name.clone(),
+                        Health {
+                            healthy: false,
+                            latency_ms: 0,
+                            protocol: String::new(),
+                        },
+                    );
+                }
+            }
+        }
         Ok(Arc::new(Self {
             config,
             dialer,
             events: crate::events::Dispatcher::default(),
             policy,
             remotes,
+            deferred,
             proxy_dns: OnceCell::new(),
-            health: RwLock::new(BTreeMap::new()),
+            health: RwLock::new(health),
             dns_cache: RwLock::new(BTreeMap::new()),
         }))
     }
@@ -305,10 +398,72 @@ impl Engine {
             .await;
         Ok(result.clone()?)
     }
-    async fn connect_remote(&self, name: &str) -> Result<Arc<dyn Remote>> {
+    pub(crate) fn outbound(&self, name: &str) -> Option<&Outbound> {
+        self.deferred
+            .get(name)
+            .and_then(OnceCell::get)
+            .or_else(|| self.config.outbounds.get(name))
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn pin_deferred(&self, name: &str) -> Result<&Outbound> {
         let cfg = &self.config.outbounds[name];
+        self.deferred[name]
+            .get_or_try_init(|| async {
+                // The OS resolver may now be on the tunnel. Even in operator-
+                // managed mode, never retry through an unbound resolver.
+                let interface = &self.config.egress_interface;
+                if interface.is_empty()
+                    || self
+                        .config
+                        .tun
+                        .iter()
+                        .chain(&self.config.direct_device)
+                        .any(|t| t.name == *interface)
+                {
+                    bail!("unresolved VPN node requires a physical egress_interface");
+                }
+                let upstream: SocketAddr = self
+                    .config
+                    .dns_upstream
+                    .parse()
+                    .context("unresolved VPN node requires a numeric physical resolver")?;
+                if self.config.dns_listen.parse::<SocketAddr>().ok() == Some(upstream) {
+                    bail!("VPN DNS listener cannot resolve its own endpoints");
+                }
+                let address = crate::platform::resolve_with_dialer(
+                    &cfg.address,
+                    &self.config.dns_upstream,
+                    interface,
+                    &self.dialer,
+                )
+                .await?
+                .into_iter()
+                .next()
+                .context("no VPN endpoint address")?;
+                let mut pinned = cfg.clone();
+                pinned.address = address.to_string();
+                // Unknown until a handshake succeeds. Restore configured fallback order.
+                self.health.write().unwrap().remove(name);
+                Ok(pinned)
+            })
+            .await
+    }
+
+    async fn connect_remote(&self, name: &str) -> Result<Arc<dyn Remote>> {
         let started = Instant::now();
-        match transport::connect_with_dialer(cfg, &self.dialer).await {
+        let connect = async {
+            #[cfg(target_os = "linux")]
+            if self.deferred.contains_key(name) {
+                let pinned = self.pin_deferred(name).await?;
+                let bound = self
+                    .dialer
+                    .on_interface(self.config.egress_interface.clone());
+                return transport::connect_with_dialer(pinned, &bound).await;
+            }
+            transport::connect_with_dialer(&self.config.outbounds[name], &self.dialer).await
+        };
+        match connect.await {
             Ok(connection) => {
                 self.health.write().unwrap().insert(
                     name.into(),
@@ -337,37 +492,52 @@ impl Engine {
         }
     }
     pub fn candidates(&self, name: &str) -> Vec<String> {
+        self.expand_candidates(name, &mut false)
+    }
+    fn expand_candidates(&self, name: &str, unresolved: &mut bool) -> Vec<String> {
         let name = normalize_outbound(name);
-        if let Some(group) = self.config.groups.get(&name) {
-            let mut members = group.members.clone();
-            match group.kind.as_str() {
-                "select" => {
-                    members = vec![if group.selected.is_empty() {
-                        members[0].clone()
-                    } else {
-                        group.selected.clone()
-                    }]
-                }
-                "url-test" => {
-                    let health = self.health.read().unwrap();
-                    members.sort_by_key(|name| {
-                        health
-                            .get(name)
-                            .map(|h| if h.healthy { h.latency_ms } else { u64::MAX })
-                            .unwrap_or(u64::MAX - 1)
-                    });
-                }
-                "fallback" => {
-                    let health = self.health.read().unwrap();
-                    members
-                        .sort_by_key(|name| health.get(name).map(|h| !h.healthy).unwrap_or(false));
-                }
-                _ => {}
+        let Some(group) = self.config.groups.get(&name) else {
+            // Traverse in configured order before sorting by health. A failed
+            // lookup may select another VPN, never a subsequent DIRECT exit,
+            // even when either member is itself a nested group.
+            if *unresolved && name == "direct" {
+                return Vec::new();
             }
-            members.iter().flat_map(|m| self.candidates(m)).collect()
-        } else {
-            vec![name]
+            *unresolved |= self
+                .deferred
+                .get(&name)
+                .is_some_and(|pin| !pin.initialized());
+            return vec![name];
+        };
+        if group.kind == "select" {
+            let selected = if group.selected.is_empty() {
+                &group.members[0]
+            } else {
+                &group.selected
+            };
+            return self.expand_candidates(selected, unresolved);
         }
+        let mut members: Vec<_> = group
+            .members
+            .iter()
+            .map(|member| (member, self.expand_candidates(member, unresolved)))
+            .collect();
+        let health = self.health.read().unwrap();
+        match group.kind.as_str() {
+            "url-test" => {
+                members.sort_by_key(|(name, _)| {
+                    health
+                        .get(*name)
+                        .map(|h| if h.healthy { h.latency_ms } else { u64::MAX })
+                        .unwrap_or(u64::MAX - 1)
+                });
+            }
+            "fallback" => {
+                members.sort_by_key(|(name, _)| health.get(*name).is_some_and(|h| !h.healthy));
+            }
+            _ => {}
+        }
+        members.into_iter().flat_map(|(_, nodes)| nodes).collect()
     }
     pub async fn select(&self, name: &str) -> Result<(String, Option<Arc<dyn Remote>>)> {
         self.select_for(name, false, None).await
@@ -677,7 +847,8 @@ impl Engine {
         })
     }
     pub fn start_health_checks(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
-        self.config
+        let checks = self
+            .config
             .groups
             .values()
             .filter(|g| g.kind == "url-test")
@@ -710,6 +881,25 @@ impl Engine {
                     }
                 })
             })
-            .collect()
+            .collect::<Vec<_>>();
+        #[cfg(target_os = "linux")]
+        if !self.deferred.is_empty() && !self.config.egress_interface.is_empty() {
+            let mut checks = checks;
+            let engine = self.clone();
+            checks.push(tokio::spawn(async move {
+                let mut delay = Duration::from_secs(1);
+                while engine.deferred.values().any(|pin| !pin.initialized()) {
+                    tokio::time::sleep(delay).await;
+                    for (name, pin) in &engine.deferred {
+                        if !pin.initialized() {
+                            let _ = engine.pin_deferred(name).await;
+                        }
+                    }
+                    delay = (2 * delay).min(Duration::from_secs(30));
+                }
+            }));
+            return checks;
+        }
+        checks
     }
 }

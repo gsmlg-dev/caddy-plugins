@@ -206,6 +206,12 @@ The TUN router also reads ordinary UDP/53 questions and answers on matched flows
 
 Before TUN routes are installed, the CLI resolves endpoint/DNS names, retains numeric endpoint addresses, captures the physical egress interface, and installs only missing endpoint host bypasses. Default VPN routes use two `/1` routes so the original default route stays intact. Cleanup removes only resources created by this process. Set `egress_interface` explicitly for a host whose route discovery would select different physical interfaces for the configured endpoints.
 
+Endpoint lookup has a shared three-second startup budget. Numeric addresses remain usable even if DNS is down. A failed standby is marked unavailable, and fallback can try another VPN node without promoting a later DIRECT exit. A selected node must still resolve before it can connect.
+
+The client retries unresolved endpoints on demand and in the background after 1, 2, 4, 8, 16 and then 30 seconds between attempts. It uses the pinned `dns_upstream` on the physical interface and binds new outer sockets to that interface before connecting to the recovered IP. The original TLS server name stays unchanged. When route discovery is disabled (`configure: false`) or cannot infer an interface, set `egress_interface` explicitly to enable recovery. Without it an unresolved node stays unavailable.
+
+Each transport attempt keeps its own `dial_timeout_ms` budget. A multi-protocol or multi-node selection may continue past 30 seconds. Queued TUN packets expire individually at 30 seconds. Fresh packets may join an ongoing selection, and expired packets are discarded.
+
 DIRECT TCP/UDP sockets and their DNS resolution bind to that physical interface. Loopback destinations, including a local resolver stub, stay local. Bound DNS uses the pinned numeric `dns_upstream`; it does not recursively call the system resolver after TUN setup.
 
 The packet router maintains bounded flow bindings and one IP association per selected remote. Each flow keeps its selected node. If another node assigns a different host address, the client changes the packet source and transport checksum and restores them on replies. IPv4 and IPv6 ICMP errors are looked up using the quoted original flow; Packet Too Big, unreachable and time-exceeded messages preserve the quotation and receive corrected outer/inner checksums. Addresses inside an assigned delegated prefix are preserved. A delegated prefix without a matching local source cannot be used as an invented host assignment.

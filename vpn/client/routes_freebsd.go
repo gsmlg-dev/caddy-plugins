@@ -3,6 +3,7 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 )
@@ -20,4 +21,12 @@ func (c *Client) prepareRoutes(endpoints []netip.Addr) error {
 		}
 	}
 	return c.checkTUNRoutes(*c.cfg.TUN)
+}
+
+func (c *Client) protectEndpoint(_ context.Context, ip netip.Addr) error {
+	if err := c.checkEndpointRoute(ip); err != nil {
+		return err
+	}
+	c.splitPeers = append(c.splitPeers, ip)
+	return nil
 }

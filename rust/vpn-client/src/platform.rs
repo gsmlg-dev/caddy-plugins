@@ -135,7 +135,7 @@ pub(crate) async fn resolve_with_dialer(
 }
 
 #[cfg(target_os = "linux")]
-fn bind_interface<T: std::os::fd::AsRawFd>(socket: &T, interface: &str) -> Result<()> {
+pub(crate) fn bind_interface<T: std::os::fd::AsRawFd>(socket: &T, interface: &str) -> Result<()> {
     if interface.is_empty() {
         return Ok(());
     }

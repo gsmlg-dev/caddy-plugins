@@ -94,7 +94,13 @@ pub async fn run(engine: Arc<Engine>) -> Result<()> {
     if primary.info.mtu != 1280 {
         bail!("peer did not assign the v1 MTU 1280 profile");
     }
-    config = effective_config(&config, &primary.info, &engine.config.outbounds[&name])?;
+    config = effective_config(
+        &config,
+        &primary.info,
+        engine
+            .outbound(&name)
+            .context("unknown primary VPN outbound")?,
+    )?;
     let direct = if let Some(cfg) = &engine.config.direct_device {
         Some(crate::platform::Device::open(cfg).await? as Arc<dyn PacketDevice>)
     } else {
@@ -219,7 +225,6 @@ const MAX_PENDING_CONNECTIONS: usize = 16;
 const MAX_PENDING_PER_OUTBOUND: usize = 64;
 const MAX_PENDING_PACKETS: usize = 512;
 const PENDING_PACKET_LIFETIME: Duration = Duration::from_secs(30);
-const MAX_SELECTION_WAIT: Duration = Duration::from_secs(30);
 const ASSOCIATION_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -236,7 +241,7 @@ struct QueuedPacket {
 struct PendingConnection {
     id: u64,
     packets: VecDeque<QueuedPacket>,
-    task: tokio::task::AbortHandle,
+    abort_if_empty: Option<tokio::task::AbortHandle>,
 }
 enum ConnectionResult {
     Selected {
@@ -318,28 +323,24 @@ impl PendingConnections {
         let id = self.next_id;
         let engine = engine.clone();
         let selected = action.clone();
-        let budget = engine
-            .candidates(&action)
-            .iter()
-            .filter_map(|name| engine.config.outbounds.get(name))
-            .fold(Duration::ZERO, |budget, config| {
-                budget.saturating_add(
-                    config
-                        .timeout()
-                        .saturating_mul(config.protocols.len() as u32),
-                )
-            })
-            .min(MAX_SELECTION_WAIT)
-            .max(Duration::from_millis(1));
+        // connect_with_dialer bounds each protocol attempt. A second timer
+        // around the whole group could cancel before H2 (or the next node).
+        // Let a multi-attempt selection finish even if its first packets
+        // expire. The result warms only the transport, never replays an Open.
+        let candidates = engine.candidates(&action);
+        let has_fallback = candidates.len() > 1
+            || candidates.iter().any(|name| {
+                engine
+                    .config
+                    .outbounds
+                    .get(name)
+                    .is_some_and(|c| c.protocols.len() > 1)
+            });
         let active_primary = self.active_primary.clone();
         let task = self.tasks.spawn(async move {
-            let result = tokio::time::timeout(
-                budget,
-                engine.select_for(&selected, true, active_primary.as_deref()),
-            )
-            .await
-            .context("TUN outbound selection timeout")
-            .and_then(|result| result);
+            let result = engine
+                .select_for(&selected, true, active_primary.as_deref())
+                .await;
             ConnectionResult::Selected {
                 action: selected,
                 id,
@@ -351,7 +352,7 @@ impl PendingConnections {
             PendingConnection {
                 id,
                 packets: VecDeque::new(),
-                task,
+                abort_if_empty: (!has_fallback).then_some(task),
             },
         );
         self.push(WaitingFor::Selection(action, id), packet);
@@ -399,7 +400,7 @@ impl PendingConnections {
             PendingConnection {
                 id,
                 packets: VecDeque::new(),
-                task,
+                abort_if_empty: Some(task),
             },
         );
         self.push(WaitingFor::Association(name, id), packet);
@@ -449,8 +450,10 @@ impl PendingConnections {
                         self.waiting.remove(&flow);
                     }
                 }
-                if pending.packets.is_empty() {
-                    pending.task.abort();
+                if pending.packets.is_empty()
+                    && let Some(task) = &pending.abort_if_empty
+                {
+                    task.abort();
                     return false;
                 }
                 true
@@ -2485,6 +2488,56 @@ mod tests {
         assert!(state.close(&mut sessions, "edge", 2));
         assert!(state.flows.is_empty());
         assert!(state.reverse.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn selection_outlives_expired_packets_and_reaches_a_later_candidate() -> Result<()> {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let engine = Engine::new(serde_json::from_value(serde_json::json!({
+            "outbounds": {
+                "slow": {"address":listener.local_addr()?.to_string(), "server_name":"localhost", "token":"test", "protocols":["h2"], "dial_timeout_ms":60000},
+                "next": {"address":"127.0.0.1:443", "server_name":"localhost", "token":"test"}
+            },
+            "groups":{"auto":{"type":"fallback","members":["slow","next"]}},
+            "default_outbound":"auto"
+        }))?)?;
+        engine
+            .inject_remote("next", Arc::new(WaitingRemote::default()))
+            .await;
+        let mut pending = PendingConnections::default();
+        let expires = Instant::now() + PENDING_PACKET_LIFETIME;
+        pending.select(&engine, "auto".into(), queued_packet(0, expires));
+        let (mut peer, _) =
+            tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
+        assert_eq!(peer.read_u8().await?, 22); // ClientHello, no Open yet.
+        tokio::time::pause();
+        tokio::time::advance(PENDING_PACKET_LIFETIME + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        pending.expire(expires);
+        assert_eq!(pending.queued, 0);
+        assert!(pending.waiting.is_empty());
+        assert!(pending.selections.contains_key("auto"));
+        pending.select(
+            &engine,
+            "auto".into(),
+            queued_packet(1, expires + PENDING_PACKET_LIFETIME),
+        );
+        assert_eq!(pending.tasks.len(), 1);
+        tokio::time::resume();
+        drop(peer);
+        let ConnectionResult::Selected { action, id, result } =
+            tokio::time::timeout(Duration::from_secs(2), pending.tasks.join_next())
+                .await?
+                .unwrap()?
+        else {
+            bail!("expected selection")
+        };
+        assert_eq!(result?.0, "next");
+        let packets = pending.take(&WaitingFor::Selection(action, id)).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].flow, queued_packet(1, expires).flow);
         Ok(())
     }
 
